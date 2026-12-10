@@ -11,7 +11,11 @@ The chat gateway supports **any Cloudflare Workers AI text-generation model that
 
 ```text
 OpenWhispr / Handy / OpenLess
-  ├─ Speech recognition: Groq Whisper (configured directly in the app)
+  ├─ Speech recognition: /v1/audio/transcriptions (auto-asr)
+  │            │  Dedicated ASR_GATEWAY_KEY
+  │            ▼
+  │       Your Cloudflare Worker → Cohere (optional) → Groq on fallback
+  │       Or configure Groq Whisper directly in the app
   └─ Text cleanup: OpenAI-compatible /v1/chat/completions
                │  Your Cloudflare Workers AI token
                ▼
@@ -75,7 +79,7 @@ See [Cohere transcription](https://docs.cohere.com/docs/audio-transcription-quic
 | `ASR_GATEWAY_KEY` | Secret | Private client token for auto-asr; required only for auto-ASR |
 | `COHERE_API_KEY` | Secret | Optional Cohere API key; enables Cohere when `ASR_STATE` KV is bound |
 
-**Where to put the Cloudflare API token:** Enter it in your dictation application's **API Key** field. The Worker forwards `Authorization: Bearer <your Cloudflare Workers AI token>` to Cloudflare. There is no server-side Cloudflare token binding to configure. Never put a real token in `worker.js`, GitHub, a README, or screenshots.
+**Where to put the Cloudflare API token:** Enter it in your dictation application's **language-model API Key** field (or the ASR API Key field only when using the Cloudflare Whisper adapter). Use the separate ASR gateway key for `auto-asr`. The Worker forwards `Authorization: Bearer <your Cloudflare Workers AI token>` to Cloudflare. There is no server-side Cloudflare token binding to configure. Never put a real token in `worker.js`, GitHub, a README, or screenshots.
 
 ### Optional model, limit, and language settings
 
@@ -159,9 +163,9 @@ OpenWhispr's **Prompt Studio** can customize text cleanup. For example:
 | Method / path | Purpose | Authorization |
 | --- | --- | --- |
 | `GET /health` | Service status, model IDs and version | None; does not expose tokens |
-| `GET /v1/models` | OpenAI-compatible model list; live Cloudflare text-generation catalog if token is supplied | Optional Bearer token; catalog listing requires Workers AI Read permission |
+| `GET /v1/models` | OpenAI-compatible model list; `auto-asr` for ASR gateway key, otherwise Cloudflare text-generation catalog | Optional Bearer token; catalog listing requires Workers AI Read permission |
 | `POST /v1/chat/completions` | Text cleanup (JSON or SSE) | Your Cloudflare Workers AI Bearer token |
-| `POST /v1/audio/transcriptions` | Optional Cloudflare Whisper adapter | Your Cloudflare Workers AI Bearer token |
+| `POST /v1/audio/transcriptions` | Auto ASR gateway or Cloudflare Whisper adapter | Dedicated ASR gateway key for `auto-asr`; Cloudflare Workers AI token for Cloudflare aliases |
 
 The model, chat and audio paths also accept requests without the `/v1` prefix for compatibility.
 
@@ -183,7 +187,7 @@ Cloudflare and Groq offer different models and have separate quotas, pricing and
 
 ## Privacy and security
 
-- This is **not** a fully local speech recognition pipeline. Groq Whisper may receive audio, and Cloudflare Workers AI receives transcribed text.
+- This is **not** a fully local speech recognition pipeline. Audio passes through the Worker when using `auto-asr`, and goes to Cohere or Groq (both may receive audio on a fallback). Cloudflare Workers AI receives transcribed text for cleanup.
 - A request with a Cloudflare API token is sent over HTTPS to your Worker. The Worker forwards the same token to Cloudflare, which validates it. Anyone with a valid token for your configured account could consume that account's inference quota; do not share tokens publicly.
 - The optional Groq fallback and delayed hedge use `GROQ_API_KEY` stored as a Worker **Secret**. Keep it out of source control.
 - The Worker logs model routing (`[llm-route] selected_model`) and limited response-status/shape metadata (`[cf-chat]` records both `requested_model` and `upstream_model` when Cloudflare provides it); it does **not** log transcript text, request headers, API tokens or full model outputs. Cloudflare's platform logs may still contain network metadata.
@@ -199,7 +203,7 @@ node --test tests/ASRFlowTest.mjs
 node --test test.mjs tests/ASRFlowTest.mjs
 ```
 
-The live speech test is opt-in. Set `DICTATION_CLEANER_TEST_AUDIO` to a local WAV file containing spoken audio and set both `DICTATION_CLEANER_TEST_GROQ_API_KEY` and `DICTATION_CLEANER_TEST_COHERE_API_KEY` to test-account credentials to exercise the real provider APIs. These variables must be provided via the environment; never commit credentials. Without them, the live test is reported as skipped. GitHub Actions runs the syntax check and both scenario suites.
+The live speech test is opt-in. Set `DICTATION_CLEANER_TEST_AUDIO` to a local WAV file containing spoken audio and set `DICTATION_CLEANER_TEST_GROQ_API_KEY` to exercise Groq with a test account. Additionally set `DICTATION_CLEANER_TEST_COHERE_API_KEY` to exercise Cohere with Groq as fallback. These variables must be provided via the environment; never commit credentials. Without the required credentials and fixture, the corresponding live tests are reported as skipped. GitHub Actions runs the syntax check and both scenario suites.
 
 ## References
 

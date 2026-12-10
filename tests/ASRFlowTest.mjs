@@ -20,8 +20,9 @@ class TestKV {
     return this.values.get(key) ?? null;
   }
 
-  async put(key, value) {
+  async put(key, value, options) {
     this.values.set(key, value);
+    this.expirationTTL = options.expirationTtl;
   }
 }
 
@@ -94,9 +95,9 @@ class ASRFlow {
   }
 
   async transcribe({ token = gatewayKey, format = 'json', filename = 'dictation.wav',
-    audio = ASRFlow.wav(), language = 'zh' } = {}) {
+    audio = ASRFlow.wav(), language = 'zh', model = 'auto-asr' } = {}) {
     const form = new FormData();
-    form.set('model', 'auto-asr');
+    form.set('model', model);
     form.set('language', language);
     form.set('prompt', 'Cloudflare, API');
     form.set('response_format', format);
@@ -109,10 +110,10 @@ class ASRFlow {
     });
   }
 
-  async clean(text) {
+  async clean(text, token = cloudflareKey) {
     return nativeFetch(this.url + '/v1/chat/completions', {
       method: 'POST',
-      headers: { authorization: 'Bearer ' + cloudflareKey, 'content-type': 'application/json' },
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify({
         model: '@cf/google/gemma-4-26b-a4b-it',
         messages: [{ role: 'user', content: text }],
@@ -123,7 +124,9 @@ class ASRFlow {
   async verifyTranscript(response, provider, expectedText) {
     assert.equal(response.status, 200, 'Dictation should succeed');
     assert.equal(response.headers.get('x-asr-provider'), provider, 'Expected ASR provider');
-    assert.equal((await response.json()).text, expectedText, 'Transcript should reach the client');
+    const result = await response.json();
+    assert.equal(result.text, expectedText, 'Transcript should reach the client');
+    return result.text;
   }
 }
 
@@ -145,10 +148,8 @@ test('Groq-only rollout transcribes audio, then sends only text to the existing 
     return Response.json({ choices: [{ message: { role: 'assistant', content: '我想測試 API。' }, finish_reason: 'stop' }] });
   });
 
-  const transcript = await flow.transcribe();
-  await flow.verifyTranscript(transcript, 'groq', '我想測試 API');
-
-  const cleaned = await flow.clean('我想測試 API');
+  const transcript = await flow.verifyTranscript(await flow.transcribe(), 'groq', '我想測試 API');
+  const cleaned = await flow.clean(transcript);
   assert.equal(cleaned.status, 200, 'Cleanup should succeed');
   assert.equal((await cleaned.json()).choices[0].message.content, '我想測試 API。', 'User receives cleaned dictation');
   assert.deepEqual(flow.calls, ['api.groq.com', 'api.cloudflare.com'], 'No extra provider requests');
@@ -187,6 +188,24 @@ test('Cohere succeeds, then rate limiting switches to Groq until cooldown expire
   assert.equal(cohereCalls, 3, 'Recover automatically after cooldown');
 });
 
+test('exhausted Cohere quota without Retry-After persists the default cooldown across dictations', async t => {
+  const state = new TestKV();
+  const flow = new ASRFlow(t, { COHERE_API_KEY: 'test-cohere-key', ASR_STATE: state });
+  await flow.start();
+  flow.simulateUpstream(host => {
+    if (host === 'api.cohere.com') {
+      return Response.json({ message: 'quota exceeded' }, { status: 429 });
+    }
+
+    return Response.json({ text: 'Groq transcript' });
+  });
+
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', 'Groq transcript');
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', 'Groq transcript');
+  assert.deepEqual(flow.calls, ['api.cohere.com', 'api.groq.com', 'api.groq.com'], 'Avoid repeated quota requests');
+  assert.equal(state.expirationTTL, 3600, 'Persist the default one-hour cooldown');
+});
+
 test('untrusted clients cannot spend server-side ASR keys and authenticated model discovery stays private', async t => {
   const flow = new ASRFlow(t);
   await flow.start();
@@ -196,6 +215,11 @@ test('untrusted clients cannot spend server-side ASR keys and authenticated mode
 
   const rejected = await flow.transcribe({ token: 'incorrect' });
   assert.equal(rejected.status, 401, 'Reject arbitrary Bearer token');
+
+  const wrongModel = await flow.transcribe({ model: 'whisper-1' });
+  assert.equal(wrongModel.status, 401, 'Do not forward the dedicated ASR key to Cloudflare Whisper');
+  const wrongRoute = await flow.clean('dictation', gatewayKey);
+  assert.equal(wrongRoute.status, 401, 'Do not forward the dedicated ASR key to Cloudflare chat');
 
   const models = await nativeFetch(flow.url + '/v1/models', {
     headers: { authorization: 'Bearer ' + gatewayKey },
@@ -262,22 +286,23 @@ const liveAudio = process.env.DICTATION_CLEANER_TEST_AUDIO;
 const liveGroq = process.env.DICTATION_CLEANER_TEST_GROQ_API_KEY;
 const liveCohere = process.env.DICTATION_CLEANER_TEST_COHERE_API_KEY;
 
-test('live speech sample reaches real Groq and Cohere test accounts', {
-  skip: !(liveAudio && liveGroq && liveCohere),
-}, async t => {
-  const flow = new ASRFlow(t, { GROQ_API_KEY: liveGroq });
-  await flow.start();
-  const audio = await readFile(liveAudio);
+const liveProviders = [
+  { name: 'groq', enabled: liveAudio && liveGroq, env: { GROQ_API_KEY: liveGroq } },
+  { name: 'cohere', enabled: liveAudio && liveGroq && liveCohere,
+    env: { GROQ_API_KEY: liveGroq, COHERE_API_KEY: liveCohere, ASR_STATE: new TestKV() } },
+];
 
-  for (const provider of ['groq', 'cohere']) {
-    if (provider === 'cohere') {
-      flow.env.COHERE_API_KEY = liveCohere;
-      flow.env.ASR_STATE = new TestKV();
-    }
+for (const provider of liveProviders) {
+  test('live speech sample reaches real ' + provider.name + ' test account', {
+    skip: !provider.enabled,
+  }, async t => {
+    const flow = new ASRFlow(t, provider.env);
+    await flow.start();
+    const audio = await readFile(liveAudio);
 
     const response = await flow.transcribe({ audio });
     assert.equal(response.status, 200, 'Live provider should transcribe');
-    assert.equal(response.headers.get('x-asr-provider'), provider, 'The intended provider must succeed');
+    assert.equal(response.headers.get('x-asr-provider'), provider.name, 'The intended provider must succeed');
     assert.ok((await response.json()).text.trim(), 'Real spoken audio should produce a nonempty transcript');
-  }
-});
+  });
+}
