@@ -27,6 +27,23 @@ class TestKV {
 }
 
 class ASRFlow {
+  static createWAV() {
+    const bytes = Buffer.alloc(3244);
+    bytes.write('RIFF', 0);
+    bytes.writeUInt32LE(bytes.length - 8, 4);
+    bytes.write('WAVEfmt ', 8);
+    bytes.writeUInt32LE(16, 16);
+    bytes.writeUInt16LE(1, 20);
+    bytes.writeUInt16LE(1, 22);
+    bytes.writeUInt32LE(16000, 24);
+    bytes.writeUInt32LE(32000, 28);
+    bytes.writeUInt16LE(2, 32);
+    bytes.writeUInt16LE(16, 34);
+    bytes.write('data', 36);
+    bytes.writeUInt32LE(bytes.length - 44, 40);
+    return bytes;
+  }
+
   constructor(t, env = {}) {
     this.calls = [];
     this.env = {
@@ -77,25 +94,8 @@ class ASRFlow {
     };
   }
 
-  static wav() {
-    const bytes = Buffer.alloc(3244);
-    bytes.write('RIFF', 0);
-    bytes.writeUInt32LE(bytes.length - 8, 4);
-    bytes.write('WAVEfmt ', 8);
-    bytes.writeUInt32LE(16, 16);
-    bytes.writeUInt16LE(1, 20);
-    bytes.writeUInt16LE(1, 22);
-    bytes.writeUInt32LE(16000, 24);
-    bytes.writeUInt32LE(32000, 28);
-    bytes.writeUInt16LE(2, 32);
-    bytes.writeUInt16LE(16, 34);
-    bytes.write('data', 36);
-    bytes.writeUInt32LE(bytes.length - 44, 40);
-    return bytes;
-  }
-
   async transcribe({ token = gatewayKey, format = 'json', filename = 'dictation.wav',
-    audio = ASRFlow.wav(), language = 'zh', model = 'auto-asr' } = {}) {
+    audio = ASRFlow.createWAV(), language = 'zh', model = 'auto-asr' } = {}) {
     const form = new FormData();
     form.set('model', model);
     form.set('language', language);
@@ -138,7 +138,7 @@ test('Groq-only rollout transcribes audio, then sends only text to the existing 
       assert.equal(options.headers.authorization, 'Bearer test-groq-key', 'Use the server-side ASR secret');
       assert.equal(options.body.get('model'), 'whisper-large-v3', 'Use Groq Whisper');
       assert.match(options.body.get('prompt'), /Cloudflare, API/, 'Preserve vocabulary hints');
-      assert.deepEqual(Buffer.from(await options.body.get('file').arrayBuffer()), ASRFlow.wav(), 'Preserve audio bytes');
+      assert.deepEqual(Buffer.from(await options.body.get('file').arrayBuffer()), ASRFlow.createWAV(), 'Preserve audio bytes');
       return Response.json({ text: '我想測試 API' });
     }
 
