@@ -2,7 +2,8 @@
  * Cloudflare Workers AI compatibility gateway for Handy, OpenLess and OpenWhispr.
  *
  * Paste entire source into an existing Cloudflare Worker and click Deploy.
- * The client supplies its own Cloudflare Workers AI token as a Bearer header.
+ * Cloudflare routes use the caller's Workers AI token. The auto-asr model
+ * uses a separate gateway secret and server-side Groq/Cohere credentials.
  * Cloudflare Workers AI is primary. Groq is used on quota exhaustion, and
  * optionally as a delayed parallel hedge for slow non-streaming requests.
  */
@@ -104,12 +105,12 @@ function nonEmptyText(env, key, defaultValue) {
 function positiveInteger(env, key, defaultValue) {
   const text = optionalText(env, key, String(defaultValue)).trim();
   if (!/^[1-9]\d*$/.test(text)) {
-    throw new Error(`${key} must be a positive integer (bytes)`);
+    throw new Error(`${key} must be a positive integer`);
   }
 
   const number = Number(text);
   if (!Number.isSafeInteger(number)) {
-    throw new Error(`${key} must be a safe integer (bytes)`);
+    throw new Error(`${key} must be a safe integer`);
   }
 
   return number;
@@ -972,7 +973,289 @@ async function handleChat(request, cloudflareToken, env, cloudflareAIRoot, setti
   }
 }
 
-async function handleTranscription(request, cloudflareToken, cloudflareAIRoot, settings) {
+class TranscriptionResponse {
+  static format(result, responseFormat, language, headers = {}) {
+    if (responseFormat === "text") {
+      return new Response(result.text, {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...headers },
+      });
+    }
+
+    if (responseFormat === "verbose_json") {
+      return responseJson({
+        text: result.text, task: "transcribe", language: result.language || language || "",
+      }, 200, headers);
+    }
+
+    return responseJson({ text: result.text }, 200, headers);
+  }
+}
+
+class ASRProvider {
+  constructor({ name, url, model, key, timeoutMs }) {
+    this.name = name;
+    this.url = url;
+    this.model = model;
+    this._key = key;
+    this._timeoutMs = timeoutMs;
+  }
+
+  _buildForm(input) {
+    const form = new FormData();
+    form.set("model", this.model);
+    for (const [key, value] of Object.entries(this._getParameters(input))) {
+      form.set(key, value);
+    }
+
+    form.set("file", input.file, input.file.name);
+    return form;
+  }
+
+  async transcribe(input, requestSignal) {
+    const startedAt = Date.now();
+    const timeoutSignal = AbortSignal.timeout(this._timeoutMs);
+    const signal = AbortSignal.any([requestSignal, timeoutSignal]);
+    const form = this._buildForm(input);
+
+    try {
+      const upstream = await fetch(this.url, {
+        method: "POST",
+        headers: { authorization: "Bearer " + this._key, accept: "application/json" },
+        body: form,
+        signal,
+        redirect: "manual",
+      });
+
+      console.info("[asr-route] upstream_response", JSON.stringify({
+        provider: this.name, model: this.model, status: upstream.status, elapsedMs: Date.now() - startedAt,
+      }));
+      if (!upstream.ok) {
+        const retryAfter = upstream.headers.get("retry-after");
+        await upstream.body?.cancel();
+        return { status: upstream.status, retryAfter };
+      }
+
+      const result = await upstream.json();
+      if (typeof result?.text !== "string") {
+        console.warn("[asr-route] invalid_transcription", JSON.stringify({ provider: this.name }));
+        return { status: 502 };
+      }
+
+      return { status: 200, result };
+    } catch (error) {
+      if (requestSignal.aborted) {
+        console.info("[asr-route] client_cancelled", JSON.stringify({ provider: this.name }));
+        throw error;
+      }
+
+      console.warn("[asr-route] upstream_failure", JSON.stringify({
+        provider: this.name, name: error.name, timedOut: timeoutSignal.aborted,
+      }));
+      return { status: timeoutSignal.aborted ? 504 : 502 };
+    }
+  }
+}
+
+class GroqASRProvider extends ASRProvider {
+  constructor(env, timeoutMs) {
+    super({
+      name: "groq",
+      url: "https://api.groq.com/openai/v1/audio/transcriptions",
+      model: nonEmptyText(env, "GROQ_ASR_MODEL", "whisper-large-v3"),
+      key: nonEmptyText(env, "GROQ_API_KEY", ""),
+      timeoutMs,
+    });
+  }
+
+  _getParameters(input) {
+    const parameters = { response_format: "json" };
+    if (input.language && input.language !== "auto") {
+      parameters.language = input.language;
+    }
+    if (input.prompt) {
+      parameters.prompt = input.prompt;
+    }
+
+    return parameters;
+  }
+}
+
+class CohereASRProvider extends ASRProvider {
+  constructor(env, key, timeoutMs) {
+    super({
+      name: "cohere",
+      url: "https://api.cohere.com/v2/audio/transcriptions",
+      model: nonEmptyText(env, "COHERE_ASR_MODEL", "cohere-transcribe-2.0"),
+      key,
+      timeoutMs,
+    });
+  }
+
+  _getParameters(input) {
+    return { language: input.language || "auto" };
+  }
+
+  supports(file) {
+    return /\.(?:flac|mp3|mpeg|mpga|ogg|wav)$/i.test(file.name);
+  }
+}
+
+class ASRCooldown {
+  static _KEY = "cohere-asr-retry-until";
+
+  static _getDelaySeconds(retryAfter, fallbackSeconds, now) {
+    if (retryAfter === null || retryAfter === undefined) {
+      return fallbackSeconds;
+    }
+    if (/^\d+$/.test(retryAfter)) {
+      return Math.min(Number(retryAfter), 31 * 86400);
+    }
+
+    const until = Date.parse(retryAfter);
+    if (Number.isFinite(until)) {
+      return Math.min(31 * 86400, Math.max(0, Math.ceil((until - now) / 1000)));
+    }
+
+    return fallbackSeconds;
+  }
+
+  constructor(binding) {
+    this._binding = binding;
+  }
+
+  async isActive() {
+    const value = await this._binding.get(this.constructor._KEY);
+    if (value === null) {
+      return false;
+    }
+
+    const until = Number(value);
+    if (!Number.isSafeInteger(until) || until <= 0) {
+      throw new Error("Invalid ASR cooldown timestamp");
+    }
+
+    return until > Date.now();
+  }
+
+  async pause(retryAfter, fallbackSeconds) {
+    const now = Date.now();
+    const seconds = this.constructor._getDelaySeconds(retryAfter, fallbackSeconds, now);
+    await this._binding.put(this.constructor._KEY, String(now + seconds * 1000), {
+      expirationTtl: Math.max(60, seconds),
+    });
+    console.info("[asr-route] cohere_cooldown", JSON.stringify({ seconds }));
+  }
+}
+
+class AutoTranscription {
+  static MODEL = "auto-asr";
+
+  static isAuthorized(authorization, env) {
+    const key = env.ASR_GATEWAY_KEY;
+    return typeof key === "string" && key.length > 0 && authorization?.split(/\s+/)[1] === key;
+  }
+
+  static async handle(input, authorization, env, signal) {
+    if (!env.ASR_GATEWAY_KEY) {
+      return apiError("Set ASR_GATEWAY_KEY Worker secret to enable auto-asr", 503, "configuration_error");
+    }
+    if (!this.isAuthorized(authorization, env)) {
+      return apiError("Invalid ASR gateway key", 401, "authentication_error");
+    }
+
+    let router;
+    try {
+      router = new this(env);
+    } catch (error) {
+      return apiError(error.message, 503, "configuration_error");
+    }
+
+    return router.transcribe(input, signal);
+  }
+
+  constructor(env) {
+    const groqTimeoutMs = positiveInteger(env, "GROQ_ASR_TIMEOUT_MS", 12000);
+    const cohereKey = optionalText(env, "COHERE_API_KEY", "").trim();
+    const cohereTimeoutMs = cohereKey ? positiveInteger(env, "COHERE_ASR_TIMEOUT_MS", 5000) : 0;
+    if (groqTimeoutMs + cohereTimeoutMs > 28000) {
+      throw new Error("Combined ASR timeouts must not exceed 28000ms");
+    }
+
+    this._groq = new GroqASRProvider(env, groqTimeoutMs);
+    this._cohere = null;
+    this._cooldown = null;
+    this._rateLimitCooldownSeconds = positiveInteger(env, "COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS", 3600);
+    if (cohereKey) {
+      if (!env.ASR_STATE) {
+        throw new Error("Bind the ASR_STATE KV namespace when COHERE_API_KEY is configured");
+      }
+
+      this._cohere = new CohereASRProvider(env, cohereKey, cohereTimeoutMs);
+      this._cooldown = new ASRCooldown(env.ASR_STATE);
+    }
+  }
+
+  async _isCohereReady(file) {
+    if (!this._cohere || !this._cohere.supports(file)) {
+      return false;
+    }
+
+    try {
+      return !(await this._cooldown.isActive());
+    } catch (error) {
+      console.warn("[asr-route] cooldown_read_failed", JSON.stringify({ name: error.name }));
+      return false;
+    }
+  }
+
+  _shouldFallback(status) {
+    return status === 429 || status === 408 || status >= 500;
+  }
+
+  async _pauseCohere(outcome) {
+    const seconds = outcome.status === 429 ? this._rateLimitCooldownSeconds : 60;
+    try {
+      await this._cooldown.pause(outcome.retryAfter, seconds);
+    } catch (error) {
+      console.warn("[asr-route] cooldown_write_failed", JSON.stringify({ name: error.name }));
+    }
+  }
+
+  _format(provider, outcome, input) {
+    if (outcome.result) {
+      return TranscriptionResponse.format(outcome.result, input.responseFormat, input.language, {
+        "x-asr-provider": provider.name,
+        "x-asr-model": provider.model,
+      });
+    }
+
+    const status = outcome.status;
+    const upstreamAuthFailed = [401, 403, 498].includes(status);
+    const redirected = status >= 300 && status < 400;
+    const clientStatus = upstreamAuthFailed || redirected ? 502 : status;
+    const message = provider.name + " ASR returned HTTP " + status;
+    return apiError(message, clientStatus, "upstream_error");
+  }
+
+  async transcribe(input, signal) {
+    let cooldownWrite;
+    if (await this._isCohereReady(input.file)) {
+      const primary = await this._cohere.transcribe(input, signal);
+      if (primary.result || !this._shouldFallback(primary.status)) {
+        return this._format(this._cohere, primary, input);
+      }
+
+      console.warn("[asr-route] cohere_fallback", JSON.stringify({ status: primary.status }));
+      cooldownWrite = this._pauseCohere(primary);
+    }
+
+    const [outcome] = await Promise.all([this._groq.transcribe(input, signal), cooldownWrite]);
+    return this._format(this._groq, outcome, input);
+  }
+}
+
+async function handleTranscription(request, cloudflareToken, env, cloudflareAIRoot, settings) {
   if (limitByHeader(request, settings.maxMultipartBytes)) {
     return apiError(`Audio upload too large (max ${settings.maxAudioBytes} bytes of audio)`, 413);
   }
@@ -998,8 +1281,13 @@ async function handleTranscription(request, cloudflareToken, cloudflareAIRoot, s
   }
 
   const model = form.get("model");
-  if (typeof model !== "string" || !settings.asrAliases.has(model.trim())) {
-    return apiError(`ASR model must be one of: ${[...settings.asrAliases].join(", ")}`, 400);
+  const isAuto = typeof model === "string" && model.trim() === AutoTranscription.MODEL;
+  if (!isAuto && (typeof model !== "string" || !settings.asrAliases.has(model.trim()))) {
+    return apiError(`ASR model must be one of: ${[...settings.asrAliases, AutoTranscription.MODEL].join(", ")}`, 400);
+  }
+
+  if (!isAuto && AutoTranscription.isAuthorized(cloudflareToken, env)) {
+    return apiError("ASR gateway key only authorizes auto-asr", 401, "authentication_error");
   }
 
   const responseFormat = form.get("response_format");
@@ -1017,18 +1305,24 @@ async function handleTranscription(request, cloudflareToken, cloudflareAIRoot, s
     return apiError("Invalid prompt", 400);
   }
 
+  const language = languageField || settings.defaultAsrLanguage;
+  const initialPrompt = contextPrompt(hint, settings);
+  if (isAuto) {
+    return AutoTranscription.handle({
+      file, language, prompt: initialPrompt, responseFormat,
+    }, cloudflareToken, env, request.signal);
+  }
+
   // Audio encoding is passed to Cloudflare Whisper, which validates the format.
   const bytes = new Uint8Array(await file.arrayBuffer());
   const input = {
     audio: toBase64(bytes),
     task: "transcribe",
   };
-  const language = languageField || settings.defaultAsrLanguage;
   if (language) {
     input.language = language;
   }
 
-  const initialPrompt = contextPrompt(hint, settings);
   if (initialPrompt) {
     input.initial_prompt = initialPrompt;
   }
@@ -1066,20 +1360,7 @@ async function handleTranscription(request, cloudflareToken, cloudflareAIRoot, s
     return apiError("Cloudflare ASR response missing result.text", 502, "upstream_error");
   }
 
-  const text = result.text;
-  if (responseFormat === "text") {
-    return new Response(text, {
-      status: 200,
-      headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
-    });
-  }
-
-  if (responseFormat === "verbose_json") {
-    // OpenLess accepts plain { text } even when segments aren't available.
-    return responseJson({ text, task: "transcribe", language: result.language || language || "" });
-  }
-
-  return responseJson({ text });
+  return TranscriptionResponse.format(result, responseFormat, language);
 }
 
 export default {
@@ -1103,7 +1384,7 @@ export default {
         service: "handy-openless-cloudflare-gateway",
         chat_model: settings.chatModel,
         transcription_model: settings.asrModel,
-        version: "3.2.1",
+        version: "3.3.0",
         hedge_enabled: settings.hedgeOnSlow,
         hedge_delay_ms: settings.hedgeDelayMs,
       });
@@ -1113,6 +1394,13 @@ export default {
     // Without a token or catalog permission, expose configured models only.
     if (request.method === "GET" && (path === "/v1/models" || path === "/models")) {
       const cloudflareToken = bearerFrom(request);
+      if (AutoTranscription.isAuthorized(cloudflareToken, env)) {
+        return responseJson({
+          object: "list",
+          data: [{ id: AutoTranscription.MODEL, object: "model", created: 0, owned_by: "gateway" }],
+        });
+      }
+
       const ids = await availableChatModels(
         settings, getCloudflareAIRoot(env.CF_ACCOUNT_ID), cloudflareToken,
       );
@@ -1135,12 +1423,16 @@ export default {
 
     const cloudflareToken = bearerFrom(request);
     if (!cloudflareToken) {
-      return apiError("Provide your Cloudflare Workers AI token in the client's API Key field", 401, "authentication_error");
+      return apiError("Provide your API Key as a Bearer token", 401, "authentication_error");
+    }
+
+    if (chat && AutoTranscription.isAuthorized(cloudflareToken, env)) {
+      return apiError("Use your Cloudflare Workers AI token for chat", 401, "authentication_error");
     }
 
     const cloudflareAIRoot = getCloudflareAIRoot(env.CF_ACCOUNT_ID);
     return chat
       ? handleChat(request, cloudflareToken, env, cloudflareAIRoot, settings)
-      : handleTranscription(request, cloudflareToken, cloudflareAIRoot, settings);
+      : handleTranscription(request, cloudflareToken, env, cloudflareAIRoot, settings);
   },
 };

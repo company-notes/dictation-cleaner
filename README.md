@@ -23,7 +23,35 @@ OpenWhispr / Handy / OpenLess
                   → Groq Qwen3.8-27B (requires GROQ_API_KEY)
 ```
 
-You can also use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflare Whisper ASR adapter. When OpenWhispr uses Groq Whisper directly, audio goes to Groq and the transcript goes to this Worker for cleanup.
+You can use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflare Whisper ASR adapter or select the private `auto-asr` model to route audio to Groq and optionally Cohere. With `auto-asr`, both ASR and LLM requests reach the same Worker as separate calls. The LLM cleanup pipeline and Cloudflare token authentication stay unchanged.
+
+### Auto ASR gateway (OpenWhispr)
+
+1. Keep the current Worker and LLM configuration. Replace its code with the updated `worker.js`.
+2. Add a new **Secret** named `ASR_GATEWAY_KEY` containing a randomly generated high-entropy token (for example, generate 32 random bytes using `openssl rand -hex 32`). This is a dedicated client credential for the private ASR route, not a provider API key.
+3. Set the `GROQ_API_KEY` Worker secret if it is not already configured. Initially omit `COHERE_API_KEY` to test Groq-only routing and compare direct versus gateway latency.
+4. In OpenWhispr, open **AI Models → Speech to Text → Dictation → Cloud Provider → Custom**. Enter your Worker base URL ending in `/v1`, the value of `ASR_GATEWAY_KEY` as the API Key, and `auto-asr` as the model. If the application fetches the model list with this key, it will receive only `auto-asr`. Leave the language-model URL, Cloudflare API token, model, and prompts unchanged.
+5. To enable Cohere, create a dedicated Workers KV namespace and bind it as `ASR_STATE` under the Worker's bindings. Add the `COHERE_API_KEY` secret, then deploy. Use a trial key only under Cohere's evaluation terms; do not assume production usage is free.
+
+The router tries Cohere Transcribe 2 first for its supported file extensions (WAV, FLAC, MP3, MPEG, MPGA, OGG). WebM and other extensions bypass Cohere and go to Groq without conversion. A 429, 408, timeout, invalid upstream response, or 5xx triggers at most one Groq fallback. Other 4xx failures (including incorrect provider credentials) are reported rather than hidden. No audio is sent to the LLM endpoint; audio is forwarded as multipart without base64 conversion or transcoding. Groq receives the Whisper vocabulary prompt; Cohere does not support that field. Both provider responses are normalized to the existing transcription response contract.
+
+Cohere's trial quota is currently 1,000 calls per month and 20 requests/minute. On a 429, the Worker persists a cooldown using the provider's Retry-After header when present, otherwise the configured cooldown (default one hour). Transient errors use a one-minute cooldown when no Retry-After is supplied. The next request after expiry probes Cohere again. The Worker does not guess a monthly reset date or claim an exact quota count; rate limits remain provider-authoritative. KV is eventually consistent, so other locations can briefly observe stale state. A KV read failure routes directly to Groq, and a write failure is logged but does not block the current Groq fallback. Use a separate KV namespace per gateway.
+
+**Optional auto-ASR settings** (Text variables; defaults shown):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GROQ_ASR_MODEL` | `whisper-large-v3` | Groq audio model |
+| `COHERE_ASR_MODEL` | `cohere-transcribe-2.0` | Cohere audio model |
+| `GROQ_ASR_TIMEOUT_MS` | `12000` | Maximum time for a Groq ASR request |
+| `COHERE_ASR_TIMEOUT_MS` | `5000` | Maximum time for a Cohere ASR request |
+| `COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS` | `3600` | Cooldown for 429 without Retry-After |
+
+The combined ASR timeouts must be no greater than 28,000 ms. The existing file size and language settings also apply. For automatic language detection, set `DEFAULT_ASR_LANGUAGE` to an empty value or send `language=auto` on the auto-ASR route. The default remains `zh` for Chinese dictation.
+
+To verify the route, check the response headers `x-asr-provider` and `x-asr-model`, and inspect Worker Observability logs for `[asr-route]`. The logs record provider, model, HTTP status, elapsed milliseconds and cooldown events, never speech, prompts or keys. Compare repeated requests with the same WAV file directly against Groq and through the Worker to measure real network overhead; the Worker adds a KV read only when Cohere is enabled and the file is supported. No latency guarantee is implied.
+
+See [Cohere transcription](https://docs.cohere.com/docs/audio-transcription-quickstart), [Cohere rate limits](https://docs.cohere.com/docs/rate-limits), [Groq speech to text](https://console.groq.com/docs/speech-to-text), and [Workers KV consistency](https://developers.cloudflare.com/kv/concepts/how-kv-works/).
 
 ## Deploy in Cloudflare
 
@@ -43,7 +71,9 @@ You can also use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflar
 
 | Name | Type | Value |
 | --- | --- | --- |
-| `GROQ_API_KEY` | Secret | Your Groq API key, used only for the optional text-cleanup fallback |
+| `GROQ_API_KEY` | Secret | Your Groq API key, used for text-cleanup fallback and auto-ASR |
+| `ASR_GATEWAY_KEY` | Secret | Private client token for auto-asr; required only for auto-ASR |
+| `COHERE_API_KEY` | Secret | Optional Cohere API key; enables Cohere when `ASR_STATE` KV is bound |
 
 **Where to put the Cloudflare API token:** Enter it in your dictation application's **API Key** field. The Worker forwards `Authorization: Bearer <your Cloudflare Workers AI token>` to Cloudflare. There is no server-side Cloudflare token binding to configure. Never put a real token in `worker.js`, GitHub, a README, or screenshots.
 
@@ -161,12 +191,15 @@ Cloudflare and Groq offer different models and have separate quotas, pricing and
 
 ## Tests
 
-Node.js 22+ is recommended. The test suite uses mocked upstream responses and does not access a real Cloudflare or Groq account.
+Node.js 22+ is recommended. The original suite exercises existing gateway contracts. The focused ASR flow suite sends real multipart HTTP requests to a local gateway server and simulates third-party responses and KV state when test accounts are not configured.
 
 ```bash
 node --check worker.js
-node --test test.mjs
+node --test tests/ASRFlowTest.mjs
+node --test test.mjs tests/ASRFlowTest.mjs
 ```
+
+The live speech test is opt-in. Set `DICTATION_CLEANER_TEST_AUDIO` to a local WAV file containing spoken audio and set both `DICTATION_CLEANER_TEST_GROQ_API_KEY` and `DICTATION_CLEANER_TEST_COHERE_API_KEY` to test-account credentials to exercise the real provider APIs. These variables must be provided via the environment; never commit credentials. Without them, the live test is reported as skipped. GitHub Actions runs the syntax check and both scenario suites.
 
 ## References
 
