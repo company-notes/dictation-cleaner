@@ -32,6 +32,7 @@ class ASRFlow {
     bytes.write('RIFF', 0);
     bytes.writeUInt32LE(bytes.length - 8, 4);
     bytes.write('WAVEfmt ', 8);
+
     bytes.writeUInt32LE(16, 16);
     bytes.writeUInt16LE(1, 20);
     bytes.writeUInt16LE(1, 22);
@@ -39,6 +40,7 @@ class ASRFlow {
     bytes.writeUInt32LE(32000, 28);
     bytes.writeUInt16LE(2, 32);
     bytes.writeUInt16LE(16, 34);
+
     bytes.write('data', 36);
     bytes.writeUInt32LE(bytes.length - 44, 40);
     return bytes;
@@ -124,6 +126,7 @@ class ASRFlow {
   async verifyTranscript(response, provider, expectedText) {
     assert.equal(response.status, 200, 'Dictation should succeed');
     assert.equal(response.headers.get('x-asr-provider'), provider, 'Expected ASR provider');
+
     const result = await response.json();
     assert.equal(result.text, expectedText, 'Transcript should reach the client');
     return result.text;
@@ -149,6 +152,7 @@ test('Groq-only rollout transcribes audio, then sends only text to the existing 
   });
 
   const transcript = await flow.verifyTranscript(await flow.transcribe(), 'groq', '我想測試 API');
+
   const cleaned = await flow.clean(transcript);
   assert.equal(cleaned.status, 200, 'Cleanup should succeed');
   assert.equal((await cleaned.json()).choices[0].message.content, '我想測試 API。', 'User receives cleaned dictation');
@@ -179,6 +183,7 @@ test('Cohere succeeds, then rate limiting switches to Groq until cooldown expire
   });
 
   await flow.verifyTranscript(await flow.transcribe(), 'cohere', 'Cohere transcript');
+
   await flow.verifyTranscript(await flow.transcribe(), 'groq', 'Groq transcript');
   await flow.verifyTranscript(await flow.transcribe(), 'groq', 'Groq transcript');
   assert.deepEqual(flow.calls, ['api.cohere.com', 'api.cohere.com', 'api.groq.com', 'api.groq.com'], 'Do not retry Cohere during cooldown');

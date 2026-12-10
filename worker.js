@@ -562,7 +562,6 @@ async function runGroqFallback(env, originalMessages, cfBody, wantsStream, setti
   }
 }
 
-
 // Opt-in delayed hedging for non-streaming chat requests. Cloudflare starts first;
 // after HEDGE_DELAY_MS, Groq starts without cancelling Cloudflare. The first
 // *usable text* wins; the other in-flight request is aborted on a best-effort
@@ -934,7 +933,6 @@ async function handleChat(request, cloudflareToken, env, cloudflareAIRoot, setti
         "x-llm-provider": "cloudflare",
         "x-llm-model": body.model,
       });
-
     }
 
     // Retry the same model with the original user message if cleanup returned no text.
@@ -1030,6 +1028,7 @@ class ASRProvider {
       console.info("[asr-route] upstream_response", JSON.stringify({
         provider: this.name, model: this.model, status: upstream.status, elapsedMs: Date.now() - startedAt,
       }));
+
       if (!upstream.ok) {
         const retryAfter = upstream.headers.get("retry-after");
         await upstream.body?.cancel();
@@ -1073,6 +1072,7 @@ class GroqASRProvider extends ASRProvider {
     if (input.language && input.language !== "auto") {
       parameters.language = input.language;
     }
+
     if (input.prompt) {
       parameters.prompt = input.prompt;
     }
@@ -1108,6 +1108,7 @@ class ASRCooldown {
     if (retryAfter === null || retryAfter === undefined) {
       return fallbackSeconds;
     }
+
     if (/^\d+$/.test(retryAfter)) {
       return Math.min(Number(retryAfter), 31 * 86400);
     }
@@ -1141,6 +1142,7 @@ class ASRCooldown {
   async pause(retryAfter, fallbackSeconds) {
     const now = Date.now();
     const seconds = this.constructor._getDelaySeconds(retryAfter, fallbackSeconds, now);
+
     await this._binding.put(this.constructor._KEY, String(now + seconds * 1000), {
       expirationTtl: Math.max(60, seconds),
     });
@@ -1186,6 +1188,7 @@ class AutoTranscription {
     this._cohere = null;
     this._cooldown = null;
     this._rateLimitCooldownSeconds = positiveInteger(env, "COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS", 3600);
+
     if (cohereKey) {
       if (!env.ASR_STATE) {
         throw new Error("Bind the ASR_STATE KV namespace when COHERE_API_KEY is configured");
@@ -1307,6 +1310,7 @@ async function handleTranscription(request, cloudflareToken, env, cloudflareAIRo
 
   const language = languageField || settings.defaultAsrLanguage;
   const initialPrompt = contextPrompt(hint, settings);
+
   if (isAuto) {
     return AutoTranscription.handle({
       file, language, prompt: initialPrompt, responseFormat,
@@ -1366,6 +1370,7 @@ async function handleTranscription(request, cloudflareToken, env, cloudflareAIRo
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+
     const configurationError = validateConfiguration(env);
     if (configurationError) {
       return apiError(configurationError, 503, "configuration_error");
