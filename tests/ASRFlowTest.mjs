@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -66,7 +67,10 @@ class ASRFlow {
           headers: incoming.headers,
           body: incoming.method === 'GET' ? undefined : Buffer.concat(chunks),
         });
-        const response = await gateway.fetch(request, this.env);
+        const pending = [];
+        const response = await gateway.fetch(request, this.env, { waitUntil: task => pending.push(task) });
+        await Promise.all(pending);
+
         outgoing.writeHead(response.status, Object.fromEntries(response.headers));
         outgoing.end(Buffer.from(await response.arrayBuffer()));
       } catch (error) {
@@ -109,6 +113,12 @@ class ASRFlow {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token },
       body: form,
+    });
+  }
+
+  async stats(date = '', token = gatewayKey) {
+    return nativeFetch(this.url + '/v1/asr/stats?date=' + date, {
+      headers: { authorization: 'Bearer ' + token },
     });
   }
 
@@ -316,6 +326,8 @@ test('dictation survives both quotas and returns to Groq before Cohere recovers'
     assert.equal(url.searchParams.get('model'), 'nova-3');
     assert.equal(url.searchParams.get('language'), 'zh-TW');
     assert.equal(url.searchParams.has('prompt'), false);
+    assert.equal(url.searchParams.has('keyterm'), false);
+    assert.equal(url.searchParams.has('language_hint'), false);
     assert.equal(options.headers.authorization, 'Token test-deepgram-key');
     assert.deepEqual(Buffer.from(await options.body.arrayBuffer()), ASRFlow.createWAV());
 
@@ -391,6 +403,194 @@ test('Deepgram requires cooldown storage and a combined timeout within the clien
   assert.equal(excessiveBudget.status, 503);
   assert.match((await excessiveBudget.json()).error.message, /28000/);
   assert.deepEqual(flow.calls, []);
+});
+
+class UsageDatabase {
+  constructor(t) {
+    this.db = new DatabaseSync(':memory:');
+    t.after(() => this.db.close());
+  }
+
+  prepare(sql) {
+    return { sql, bind: (...args) => ({ sql, args }) };
+  }
+
+  async batch(statements) {
+    return statements.map(({ sql, args = [] }) => ({
+      results: this.db.prepare(sql).all(...args),
+    }));
+  }
+}
+
+test('bilingual dictation selects Deepgram first, then falls back in configured order', async t => {
+  const flow = new DeepgramFlow(t, {
+    ASR_PROVIDER_ORDER: 'deepgram,groq,cohere',
+    DEEPGRAM_ASR_LANGUAGE: 'multi',
+    DEEPGRAM_ASR_KEYTERMS: 'OpenWhispr, Cloudflare Workers, OpenWhispr',
+  });
+  await flow.start();
+  let query;
+
+  flow.simulateUpstream((host, options, url) => {
+    if (host === 'api.deepgram.com') {
+      query = url.searchParams;
+      return Response.json({}, { status: 503 });
+    }
+
+    return Response.json({ text: '完成' });
+  });
+
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', '完成');
+  assert.deepEqual(flow.calls, ['api.deepgram.com', 'api.groq.com']);
+  assert.equal(query.get('language'), 'multi');
+  assert.deepEqual(query.getAll('language_hint'), ['zh', 'en']);
+  assert.deepEqual(query.getAll('keyterm'), ['OpenWhispr', 'Cloudflare Workers']);
+  assert.equal(query.has('detect_language'), false);
+});
+
+test('approved credentials rotate across dictations but a quota error skips the whole provider', async t => {
+  const flow = new DeepgramFlow(t, { COHERE_ASR_KEYS: '["alpha","beta"]' });
+  await flow.start();
+  const credentials = [];
+
+  flow.simulateUpstream((host, options) => {
+    if (host === 'api.cohere.com') {
+      credentials.push(options.headers.authorization);
+      if (credentials.length === 3) {
+        return Response.json({}, { status: 429 });
+      }
+    }
+
+    return Response.json({ text: '測試' });
+  });
+
+  for (const provider of ['cohere', 'cohere', 'groq', 'groq']) {
+    await flow.verifyTranscript(await flow.transcribe(), provider, '測試');
+  }
+
+  assert.deepEqual(credentials, ['Bearer alpha', 'Bearer beta', 'Bearer alpha']);
+  assert.deepEqual(flow.calls.slice(3), ['api.groq.com', 'api.groq.com']);
+});
+
+test('unsafe configuration never sends audio or exposes credential values', async t => {
+  const flow = new DeepgramFlow(t);
+  await flow.start();
+  flow.simulateUpstream(() => Response.json({ text: 'unexpected' }));
+
+  for (const [name, value] of Object.entries({
+    ASR_PROVIDER_ORDER: 'deepgram,groq,groq',
+    GROQ_ASR_KEYS: '["secret","secret"]',
+    COHERE_ASR_KEYS: 'secret',
+    DEEPGRAM_ASR_KEYS: '[]',
+    DEEPGRAM_ASR_KEYTERMS: 'secret:5',
+  })) {
+    flow.env[name] = value;
+    const response = await flow.transcribe();
+    assert.equal(response.status, 503, name);
+    assert.doesNotMatch(await response.text(), /secret/);
+    delete flow.env[name];
+  }
+
+  assert.deepEqual(flow.calls, []);
+});
+
+test('private daily and monthly usage includes fallback attempts, latency and concurrent dictations', async t => {
+  const flow = new DeepgramFlow(t, { ASR_STATS: new UsageDatabase(t) });
+  await flow.start();
+
+  assert.equal((await flow.stats('', cloudflareKey)).status, 401);
+  assert.equal((await flow.stats('2026-02-30')).status, 400);
+
+  flow.simulateDualLimit(async () => {
+    await delay(10);
+    return Response.json({
+      metadata: { duration: 1.25 },
+      results: { channels: [{ alternatives: [{ transcript: 'private text' }] }] },
+    });
+  });
+  await flow.verifyTranscript(await flow.transcribe(), 'deepgram', 'private text');
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    await flow.verifyTranscript(await flow.transcribe(), 'deepgram', 'private text');
+  }));
+
+  const report = await flow.stats();
+  assert.equal(report.status, 200);
+  assert.equal(report.headers.get('cache-control'), 'no-store');
+
+  const data = await report.json();
+  assert.doesNotMatch(JSON.stringify(data), /private text|test-deepgram-key|Cloudflare/);
+
+  for (const rows of [data.daily, data.monthly]) {
+    const providers = Object.fromEntries(rows.map(row => [row.provider, row]));
+    assert.equal(providers.cohere.rateLimited, 1);
+    assert.equal(providers.groq.successPercent, 0);
+    assert.equal(providers.groq.avgSuccessMs, null);
+    assert.equal(providers.deepgram.attempts, 4);
+    assert.equal(providers.deepgram.successPercent, 100);
+    assert.equal(providers.deepgram.audioSeconds, 5);
+    assert.ok(providers.deepgram.avgSuccessMs >= 8);
+  }
+
+  assert.deepEqual((await (await flow.stats('2020-01-01')).json()).monthly, []);
+});
+
+test('a failed stats write leaves dictation usable and reports unavailable data', async t => {
+  const flow = new ASRFlow(t, { ASR_STATS: new UsageDatabase(t) });
+  await flow.start();
+  flow.env.ASR_STATS.batch = async () => { throw new Error('offline'); };
+  flow.simulateUpstream(() => Response.json({ text: '可用' }));
+
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', '可用');
+  assert.equal((await flow.stats()).status, 503);
+});
+
+test('Taipei midnight splits days and months and monthly rates weight every attempt', async t => {
+  const flow = new ASRFlow(t, { ASR_STATS: new UsageDatabase(t) });
+  await flow.start();
+
+  let now = Date.parse('2026-01-31T15:59:59Z');
+  t.mock.method(Date, 'now', () => now);
+  let status = 200;
+  flow.simulateUpstream((host, options) => {
+    assert.equal(options.body.get('response_format'), 'verbose_json');
+    return Response.json({ text: 'OK', duration: 2.5 }, { status });
+  });
+
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', 'OK');
+
+  now += 1000;
+  status = 429;
+  assert.equal((await flow.transcribe()).status, 429);
+
+  now += 86400000;
+  status = 200;
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', 'OK');
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', 'OK');
+
+  const current = await (await flow.stats()).json();
+  assert.equal(current.date, '2026-02-02');
+  assert.equal(current.daily[0].attempts, 2);
+  assert.equal(current.monthly[0].attempts, 3);
+  assert.equal(current.monthly[0].successPercent, 66.67);
+  assert.equal(current.monthly[0].audioSeconds, 5);
+  assert.equal(current.monthly[0].timedClips, 2);
+
+  const previous = await (await flow.stats('2026-01-31')).json();
+  assert.equal(previous.monthly[0].attempts, 1);
+  assert.equal(previous.monthly[0].rateLimited, 0);
+});
+
+test('only configured routes can receive audio and unsupported formats cause no upload', async t => {
+  const flow = new DeepgramFlow(t, { ASR_PROVIDER_ORDER: 'cohere' });
+  await flow.start();
+  flow.simulateUpstream(() => Response.json({ text: 'OK' }));
+
+  const webm = await flow.transcribe({ filename: 'dictation.webm' });
+  assert.equal(webm.status, 415);
+  assert.deepEqual(flow.calls, []);
+
+  await flow.verifyTranscript(await flow.transcribe(), 'cohere', 'OK');
+  assert.deepEqual(flow.calls, ['api.cohere.com']);
 });
 
 const liveAudio = process.env.DICTATION_CLEANER_TEST_AUDIO;

@@ -36,9 +36,9 @@ You can use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflare Whi
 3. Set the `GROQ_API_KEY` Worker secret if it is not already configured. Initially omit `COHERE_API_KEY` to test Groq-only routing and compare direct versus gateway latency.
 4. In OpenWhispr, open **AI Models → Speech to Text → Dictation → Cloud Provider → Custom**. Enter your Worker base URL ending in `/v1`, the value of `ASR_GATEWAY_KEY` as the API Key, and `auto-asr` as the model. If the application fetches the model list with this key, it will receive only `auto-asr`. Leave the language-model URL, Cloudflare API token, model, and prompts unchanged.
 5. To enable Cohere, create a dedicated Workers KV namespace and bind it as `ASR_STATE` under the Worker's bindings. Add the `COHERE_API_KEY` secret, then deploy. Use a trial key only under Cohere's evaluation terms; do not assume production usage is free.
-6. To add [Deepgram Nova-3](https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded), reuse the same `ASR_STATE` binding and add the Worker secret `DEEPGRAM_API_KEY`. Deploy the updated Worker. Keep the OpenWhispr settings unchanged. Remove the secret to disable Deepgram.
+6. To add [Deepgram Nova-3](https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded), reuse the same `ASR_STATE` binding and add the Worker secret `DEEPGRAM_API_KEY`. Deploy the updated Worker. Keep the OpenWhispr settings unchanged. With default ordering and single keys, remove the secret to disable Deepgram.
 
-The router tries Cohere for WAV, FLAC, MP3, MPEG, MPGA and OGG. Other extensions, including WebM, start at Groq. A 429, 408, timeout, invalid transcript or 5xx advances to the next available provider. Each provider receives at most one attempt per dictation. Other 4xx errors, including credential failures, stop the chain. Only Groq receives the vocabulary prompt. Cohere and Groq receive multipart forms. Deepgram receives the original binary audio with smart formatting enabled. For Deepgram, `zh` maps to `zh-TW`, empty or `auto` enables language detection, and other language codes pass through.
+By default the router tries Cohere for WAV, FLAC, MP3, MPEG, MPGA and OGG. Other extensions, including WebM, start at Groq. A 429, 408, timeout, invalid transcript or 5xx advances to the next available provider. Each provider receives at most one attempt per dictation. Other 4xx errors, including credential failures, stop the chain. Only Groq receives the vocabulary prompt. Cohere and Groq receive multipart forms. Deepgram receives the original binary audio with smart formatting enabled. For Deepgram, `zh` maps to `zh-TW`, empty or `auto` enables language detection, and other language codes pass through.
 
 Cohere keeps its existing KV cooldown. Enabling Deepgram adds independent Groq and Deepgram cooldowns. Each uses Retry-After when valid. Otherwise the delay is 60 seconds except for Cohere 429 responses, which default to one hour. Each eligible provider is tried again after expiry. If all eligible providers are cooling down, the gateway returns 429 without uploading audio. KV is eventually consistent. On KV read failure the gateway still attempts Groq and skips providers whose cooldown cannot be checked. Write failures are logged and do not prevent fallback.
 
@@ -46,6 +46,9 @@ Cohere keeps its existing KV cooldown. Enabling Deepgram adds independent Groq a
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `ASR_PROVIDER_ORDER` | unset | Optional ordered subset of cohere, groq, deepgram |
+| `DEEPGRAM_ASR_LANGUAGE` | unset | Deepgram-only language override, including multi or auto |
+| `DEEPGRAM_ASR_KEYTERMS` | empty | Optional comma-separated vocabulary |
 | `DEEPGRAM_ASR_MODEL` | `nova-3` | Deepgram pre-recorded audio model |
 | `DEEPGRAM_ASR_TIMEOUT_MS` | `9000` | Maximum time for Deepgram |
 | `GROQ_ASR_MODEL` | `whisper-large-v3` | Groq audio model |
@@ -59,6 +62,43 @@ The combined ASR timeouts must be no greater than 28,000 ms. The existing file s
 To verify the route, check the response headers `x-asr-provider` and `x-asr-model`, and inspect Worker Observability logs for `[asr-route]`. The logs record provider, model, HTTP status, elapsed milliseconds and cooldown events, never speech, prompts or keys. Compare repeated requests with the same WAV file directly against Groq and through the Worker to measure real network overhead; each provider with a cooldown incurs one KV read when reached for a supported file. No latency guarantee is implied.
 
 See [Cohere transcription](https://docs.cohere.com/docs/audio-transcription-quickstart), [Cohere rate limits](https://docs.cohere.com/docs/rate-limits), [Groq speech to text](https://console.groq.com/docs/speech-to-text), and [Workers KV consistency](https://developers.cloudflare.com/kv/concepts/how-kv-works/).
+
+### Provider order and credential rotation
+
+The default order is Cohere → Groq → Deepgram. Without an explicit order, Groq is required and providers without optional keys are skipped. Set `ASR_PROVIDER_ORDER` to a comma-separated list to change priority. For example, `deepgram,cohere,groq` tries Nova-3 first. A shorter list enables only its named providers. Unknown names, duplicates, missing credentials for an explicit route or a combined timeout over 28 seconds return 503 before any audio upload. Keep the existing `ASR_STATE` KV binding for Cohere or Deepgram.
+
+For each provider, retain the existing single API key or supply a Worker **Secret** containing a JSON array of approved credentials. For example, set `DEEPGRAM_ASR_KEYS` to `["first-key","second-key"]` with your own values. The equivalent names are `COHERE_ASR_KEYS` and `GROQ_ASR_KEYS`. Each array replaces its single key for speech only. Groq chat continues using `GROQ_API_KEY`. Update the array to remove a retired key, then revoke it with the provider.
+
+Use only credentials authorized for the same workload. Successive attempts rotate within each warm Worker isolate. A restart resets that cursor, so traffic can be uneven across locations. Rotation does not increase quota. A 429 advances to the next provider, and a provider cooldown covers all its keys. Authentication errors remain visible. Never use trial accounts to combine quotas.
+
+### Deepgram dictation settings
+
+For Taiwan Mandarin, keep the default `zh` mapping to `zh-TW`. To test [Mandarin/English code-switching](https://developers.deepgram.com/docs/nova-3-language-prompting), set `DEEPGRAM_ASR_LANGUAGE=multi`. This overrides the input language for Deepgram alone. Nova-3 receives separate `zh` and `en` hints. Its multilingual Mandarin output may use simplified characters. Remove the override to follow OpenWhispr again.
+
+For [Keyterm Prompting](https://developers.deepgram.com/docs/keyterm), set `DEEPGRAM_ASR_KEYTERMS` to a short list like `OpenWhispr,Cloudflare Workers,GitHub,Cohere,Groq`. The gateway deduplicates terms, rejects weights and limits the list to 500 UTF-8 bytes. Use public vocabulary only. These terms travel in the Deepgram query string and can appear in URL logs. Client prompts are never copied to this list. Both options are off by default and can increase [Deepgram charges](https://deepgram.com/pricing).
+
+### Private daily and monthly speech statistics
+
+1. Create a dedicated empty Cloudflare D1 database and bind it to the Worker as `ASR_STATS`. Keep `ASR_STATE` for cooldowns. No manual migration is needed.
+2. Deploy the updated Worker and dictate a sentence. The first write or report creates `asr_daily`. There is no historical backfill. Without D1, dictation still works and reports return 503.
+3. Set `WORKER_URL` to the Worker origin without `/v1` and supply `ASR_GATEWAY_KEY` through your local environment. Request today's report or replace the example date to select a different day and its calendar month.
+
+```sh
+curl -fsS -H "Authorization: Bearer $ASR_GATEWAY_KEY" "$WORKER_URL/v1/asr/stats"
+curl -fsS -H "Authorization: Bearer $ASR_GATEWAY_KEY" "$WORKER_URL/v1/asr/stats?date=2026-12-21"
+```
+
+The JSON arrays `daily` and `monthly` include only providers with recorded attempts. Buckets use the attempt start time in Asia/Taipei. One dictation can count toward multiple providers. Skipped routes and client cancellations are excluded.
+
+| Field | Interpretation |
+| --- | --- |
+| `attempts`, `successes`, `rateLimited` | Completed attempts, valid transcripts, HTTP 429 responses |
+| `successPercent` | Successful transcripts divided by attempts, in percent |
+| `avgSuccessMs` | Mean latency through transcript parsing for successful attempts, null without successes |
+| `avgAttemptMs` | Mean latency including errors and timeouts |
+| `audioSeconds`, `timedClips` | Sum and count of successful responses with reported duration. Zero timed clips means duration is unknown. Groq requests verbose JSON when statistics are enabled. |
+
+The Worker saves aggregate counters in one background D1 batch per dictation. Recent requests can take a moment to appear. Database failures log `[asr-stats] write_failed` and may leave gaps. D1 stores no audio, transcripts, prompts, keys or per-user identifiers. These figures exclude chat and direct Cloudflare Whisper calls and are not provider billing totals.
 
 ## Deploy in Cloudflare
 
@@ -169,6 +209,7 @@ OpenWhispr's **Prompt Studio** can customize text cleanup. For example:
 | `GET /health` | Service status, model IDs and version | None; does not expose tokens |
 | `GET /v1/models` | OpenAI-compatible model list; `auto-asr` for ASR gateway key, otherwise Cloudflare text-generation catalog | Optional Bearer token; catalog listing requires Workers AI Read permission |
 | `POST /v1/chat/completions` | Text cleanup (JSON or SSE) | Your Cloudflare Workers AI Bearer token |
+| `GET /v1/asr/stats` | Provider statistics for the selected date and month | ASR gateway Bearer token |
 | `POST /v1/audio/transcriptions` | Auto ASR gateway or Cloudflare Whisper adapter | Dedicated ASR gateway key for `auto-asr`; Cloudflare Workers AI token for Cloudflare aliases |
 
 The model, chat and audio paths also accept requests without the `/v1` prefix for compatibility.
@@ -199,7 +240,7 @@ Cloudflare and Groq offer different models and have separate quotas, pricing and
 
 ## Tests
 
-Node.js 22+ is recommended. The original suite exercises existing gateway contracts. The focused ASR flow suite sends real multipart HTTP requests to a local gateway server and simulates third-party responses and KV state when test accounts are not configured.
+Use Node.js 22.13+ with built-in SQLite for local statistics scenarios. The original suite exercises existing gateway contracts. The focused ASR flow suite sends real multipart HTTP requests to a local gateway server and simulates third-party responses and KV state when test accounts are not configured.
 
 ```bash
 node --check worker.js
