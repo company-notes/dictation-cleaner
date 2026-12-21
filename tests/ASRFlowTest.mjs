@@ -90,9 +90,9 @@ class ASRFlow {
 
   simulateUpstream(handler) {
     globalThis.fetch = async (url, options) => {
-      const host = new URL(url).hostname;
-      this.calls.push(host);
-      return handler(host, options);
+      const endpoint = new URL(url);
+      this.calls.push(endpoint.hostname);
+      return handler(endpoint.hostname, options, endpoint);
     };
   }
 
@@ -287,11 +287,122 @@ test('both providers failing returns an error rather than a fake transcript', as
   assert.deepEqual(flow.calls, ['api.cohere.com', 'api.groq.com'], 'Only one fallback attempt');
 });
 
+class DeepgramFlow extends ASRFlow {
+  constructor(t, env = {}) {
+    super(t, {
+      ASR_STATE: new TestKV(),
+      COHERE_API_KEY: 'test-cohere-key',
+      DEEPGRAM_API_KEY: 'test-deepgram-key',
+      ...env,
+    });
+  }
+
+  simulateDualLimit(respond) {
+    this.simulateUpstream((host, options, url) => {
+      if (host === 'api.deepgram.com') {
+        return respond(options, url);
+      }
+
+      return Response.json({}, { status: 429, headers: { 'retry-after': host === 'api.groq.com' ? '60' : '3600' } });
+    });
+  }
+}
+
+test('dictation survives both quotas and returns to Groq before Cohere recovers', async t => {
+  const flow = new DeepgramFlow(t);
+  await flow.start();
+  flow.simulateDualLimit(async (options, url) => {
+    assert.equal(url.pathname, '/v1/listen');
+    assert.equal(url.searchParams.get('model'), 'nova-3');
+    assert.equal(url.searchParams.get('language'), 'zh-TW');
+    assert.equal(url.searchParams.has('prompt'), false);
+    assert.equal(options.headers.authorization, 'Token test-deepgram-key');
+    assert.deepEqual(Buffer.from(await options.body.arrayBuffer()), ASRFlow.createWAV());
+
+    return Response.json({ results: { channels: [{ alternatives: [{ transcript: '語音測試' }] }] } });
+  });
+
+  const first = await flow.transcribe();
+  await flow.verifyTranscript(first, 'deepgram', '語音測試');
+  assert.equal(first.headers.get('x-asr-model'), 'nova-3');
+
+  const second = await flow.transcribe({ format: 'text' });
+  assert.equal(second.status, 200);
+  assert.equal(await second.text(), '語音測試');
+  assert.deepEqual(flow.calls, ['api.cohere.com', 'api.groq.com', 'api.deepgram.com', 'api.deepgram.com']);
+
+  flow.env.ASR_STATE.values.set('groq-asr-retry-until', String(Date.now() - 1));
+  flow.simulateUpstream(() => Response.json({ text: '恢復' }));
+  await flow.verifyTranscript(await flow.transcribe(), 'groq', '恢復');
+  assert.equal(flow.calls.at(-1), 'api.groq.com');
+});
+
+test('all providers rate limited return 429 without repeating requests during cooldown', async t => {
+  const flow = new DeepgramFlow(t);
+  await flow.start();
+  flow.simulateDualLimit(() => Response.json({}, { status: 429 }));
+
+  assert.equal((await flow.transcribe()).status, 429);
+  const retry = await flow.transcribe();
+  assert.equal(retry.status, 429);
+  assert.ok((await retry.json()).error);
+  assert.deepEqual(flow.calls, ['api.cohere.com', 'api.groq.com', 'api.deepgram.com']);
+});
+
+test('unusable Deepgram results fail visibly during automatic language detection', async t => {
+  const flow = new DeepgramFlow(t, { COHERE_API_KEY: '' });
+  await flow.start();
+  let query;
+  flow.simulateDualLimit((options, url) => {
+    query = url.searchParams;
+    return Response.json({ results: { channels: [] } });
+  });
+
+  const response = await flow.transcribe({ language: 'auto' });
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error.message, /deepgram/);
+  assert.equal(query.get('detect_language'), 'true');
+  assert.equal(query.has('language'), false);
+});
+
+test('bad Groq credentials stop the request before audio reaches Deepgram', async t => {
+  const flow = new DeepgramFlow(t);
+  await flow.start();
+  flow.simulateUpstream(() => Response.json({}, { status: 401 }));
+
+  const response = await flow.transcribe({ filename: 'dictation.webm' });
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error.message, /groq ASR returned HTTP 401/);
+  assert.deepEqual(flow.calls, ['api.groq.com']);
+});
+
+test('Deepgram requires cooldown storage and a combined timeout within the client budget', async t => {
+  const flow = new DeepgramFlow(t, { ASR_STATE: undefined });
+  await flow.start();
+  flow.simulateUpstream(() => Response.json({ text: 'unexpected' }));
+
+  const missingStorage = await flow.transcribe();
+  assert.equal(missingStorage.status, 503);
+  assert.match((await missingStorage.json()).error.message, /ASR_STATE/);
+
+  flow.env.ASR_STATE = new TestKV();
+  flow.env.DEEPGRAM_ASR_TIMEOUT_MS = '12000';
+  const excessiveBudget = await flow.transcribe();
+  assert.equal(excessiveBudget.status, 503);
+  assert.match((await excessiveBudget.json()).error.message, /28000/);
+  assert.deepEqual(flow.calls, []);
+});
+
 const liveAudio = process.env.DICTATION_CLEANER_TEST_AUDIO;
 const liveGroq = process.env.DICTATION_CLEANER_TEST_GROQ_API_KEY;
 const liveCohere = process.env.DICTATION_CLEANER_TEST_COHERE_API_KEY;
+const liveDeepgram = process.env.DICTATION_CLEANER_TEST_DEEPGRAM_API_KEY;
+const liveState = new TestKV();
+liveState.values.set('groq-asr-retry-until', String(Date.now() + 600000));
 
 const liveProviders = [
+  { name: 'deepgram', enabled: liveAudio && liveDeepgram,
+    env: { DEEPGRAM_API_KEY: liveDeepgram, ASR_STATE: liveState } },
   { name: 'groq', enabled: liveAudio && liveGroq, env: { GROQ_API_KEY: liveGroq } },
   { name: 'cohere', enabled: liveAudio && liveGroq && liveCohere,
     env: { GROQ_API_KEY: liveGroq, COHERE_API_KEY: liveCohere, ASR_STATE: new TestKV() } },

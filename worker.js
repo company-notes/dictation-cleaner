@@ -3,7 +3,7 @@
  *
  * Paste entire source into an existing Cloudflare Worker and click Deploy.
  * Cloudflare routes use the caller's Workers AI token. The auto-asr model
- * uses a separate gateway secret and server-side Groq/Cohere credentials.
+ * uses a separate gateway secret and server-side Groq, Cohere and Deepgram credentials.
  * Cloudflare Workers AI is primary. Groq is used on quota exhaustion, and
  * optionally as a delayed parallel hedge for slow non-streaming requests.
  */
@@ -999,28 +999,25 @@ class ASRProvider {
     this._timeoutMs = timeoutMs;
   }
 
-  _buildForm(input) {
-    const form = new FormData();
-    form.set("model", this.model);
-    for (const [key, value] of Object.entries(this._getParameters(input))) {
-      form.set(key, value);
-    }
+  supports() {
+    return true;
+  }
 
-    form.set("file", input.file, input.file.name);
-    return form;
+  _normalize(payload) {
+    return payload;
   }
 
   async transcribe(input, requestSignal) {
     const startedAt = Date.now();
     const timeoutSignal = AbortSignal.timeout(this._timeoutMs);
     const signal = AbortSignal.any([requestSignal, timeoutSignal]);
-    const form = this._buildForm(input);
+    const { url, headers, body } = this._request(input);
 
     try {
-      const upstream = await fetch(this.url, {
+      const upstream = await fetch(url, {
         method: "POST",
-        headers: { authorization: "Bearer " + this._key, accept: "application/json" },
-        body: form,
+        headers: { ...headers, accept: "application/json" },
+        body,
         signal,
         redirect: "manual",
       });
@@ -1035,7 +1032,7 @@ class ASRProvider {
         return { status: upstream.status, retryAfter };
       }
 
-      const result = await upstream.json();
+      const result = this._normalize(await upstream.json());
       if (typeof result?.text !== "string") {
         console.warn("[asr-route] invalid_transcription", JSON.stringify({ provider: this.name }));
         return { status: 502 };
@@ -1056,7 +1053,20 @@ class ASRProvider {
   }
 }
 
-class GroqASRProvider extends ASRProvider {
+class MultipartASRProvider extends ASRProvider {
+  _request(input) {
+    const form = new FormData();
+    form.set("model", this.model);
+    for (const [key, value] of Object.entries(this._getParameters(input))) {
+      form.set(key, value);
+    }
+
+    form.set("file", input.file, input.file.name);
+    return { url: this.url, headers: { authorization: "Bearer " + this._key }, body: form };
+  }
+}
+
+class GroqASRProvider extends MultipartASRProvider {
   constructor(env, timeoutMs) {
     super({
       name: "groq",
@@ -1081,7 +1091,7 @@ class GroqASRProvider extends ASRProvider {
   }
 }
 
-class CohereASRProvider extends ASRProvider {
+class CohereASRProvider extends MultipartASRProvider {
   constructor(env, key, timeoutMs) {
     super({
       name: "cohere",
@@ -1101,9 +1111,42 @@ class CohereASRProvider extends ASRProvider {
   }
 }
 
-class ASRCooldown {
-  static _KEY = "cohere-asr-retry-until";
+class DeepgramASRProvider extends ASRProvider {
+  constructor(env, key, timeoutMs) {
+    super({
+      name: "deepgram",
+      url: "https://api.deepgram.com/v1/listen",
+      model: nonEmptyText(env, "DEEPGRAM_ASR_MODEL", "nova-3"),
+      key,
+      timeoutMs,
+    });
+  }
 
+  _request({ file, language }) {
+    const url = new URL(this.url);
+    url.searchParams.set("model", this.model);
+    url.searchParams.set("smart_format", "true");
+
+    if (!language || language === "auto") {
+      url.searchParams.set("detect_language", "true");
+    } else {
+      url.searchParams.set("language", language === "zh" ? "zh-TW" : language);
+    }
+
+    const headers = {
+      authorization: "Token " + this._key,
+      "content-type": file.type.startsWith("audio/") ? file.type : "application/octet-stream",
+    };
+    return { url: url.href, headers, body: file };
+  }
+
+  _normalize(payload) {
+    const channel = payload?.results?.channels?.[0];
+    return { text: channel?.alternatives?.[0]?.transcript, language: channel?.detected_language };
+  }
+}
+
+class ASRCooldown {
   static _getDelaySeconds(retryAfter, fallbackSeconds, now) {
     if (retryAfter === null || retryAfter === undefined) {
       return fallbackSeconds;
@@ -1121,12 +1164,15 @@ class ASRCooldown {
     return fallbackSeconds;
   }
 
-  constructor(binding) {
+  constructor(binding, provider, rateLimitSeconds) {
     this._binding = binding;
+    this._provider = provider;
+    this._key = provider + "-asr-retry-until";
+    this._rateLimitSeconds = rateLimitSeconds;
   }
 
   async isActive() {
-    const value = await this._binding.get(this.constructor._KEY);
+    const value = await this._binding.get(this._key);
     if (value === null) {
       return false;
     }
@@ -1139,14 +1185,15 @@ class ASRCooldown {
     return until > Date.now();
   }
 
-  async pause(retryAfter, fallbackSeconds) {
+  async pause({ retryAfter, status }) {
+    const fallbackSeconds = status === 429 ? this._rateLimitSeconds : 60;
     const now = Date.now();
     const seconds = this.constructor._getDelaySeconds(retryAfter, fallbackSeconds, now);
 
-    await this._binding.put(this.constructor._KEY, String(now + seconds * 1000), {
+    await this._binding.put(this._key, String(now + seconds * 1000), {
       expirationTtl: Math.max(60, seconds),
     });
-    console.info("[asr-route] cohere_cooldown", JSON.stringify({ seconds }));
+    console.info("[asr-route] " + this._provider + "_cooldown", JSON.stringify({ seconds, status }));
   }
 }
 
@@ -1180,35 +1227,52 @@ class AutoTranscription {
     const groqTimeoutMs = positiveInteger(env, "GROQ_ASR_TIMEOUT_MS", 12000);
     const cohereKey = optionalText(env, "COHERE_API_KEY", "").trim();
     const cohereTimeoutMs = cohereKey ? positiveInteger(env, "COHERE_ASR_TIMEOUT_MS", 5000) : 0;
-    if (groqTimeoutMs + cohereTimeoutMs > 28000) {
+    const deepgramKey = optionalText(env, "DEEPGRAM_API_KEY", "").trim();
+    const deepgramTimeoutMs = deepgramKey ? positiveInteger(env, "DEEPGRAM_ASR_TIMEOUT_MS", 9000) : 0;
+
+    if (groqTimeoutMs + cohereTimeoutMs + deepgramTimeoutMs > 28000) {
       throw new Error("Combined ASR timeouts must not exceed 28000ms");
     }
 
-    this._groq = new GroqASRProvider(env, groqTimeoutMs);
-    this._cohere = null;
-    this._cooldown = null;
-    this._rateLimitCooldownSeconds = positiveInteger(env, "COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS", 3600);
+    if ((cohereKey || deepgramKey) && !env.ASR_STATE) {
+      throw new Error("Bind ASR_STATE KV to enable Cohere or Deepgram");
+    }
 
+    this._routes = [];
     if (cohereKey) {
-      if (!env.ASR_STATE) {
-        throw new Error("Bind the ASR_STATE KV namespace when COHERE_API_KEY is configured");
-      }
+      const provider = new CohereASRProvider(env, cohereKey, cohereTimeoutMs);
+      const seconds = positiveInteger(env, "COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS", 3600);
+      this._routes.push({ provider, cooldown: new ASRCooldown(env.ASR_STATE, provider.name, seconds) });
+    }
 
-      this._cohere = new CohereASRProvider(env, cohereKey, cohereTimeoutMs);
-      this._cooldown = new ASRCooldown(env.ASR_STATE);
+    const groq = new GroqASRProvider(env, groqTimeoutMs);
+    this._routes.push({
+      provider: groq,
+      cooldown: deepgramKey ? new ASRCooldown(env.ASR_STATE, groq.name, 60) : null,
+    });
+
+    if (deepgramKey) {
+      const provider = new DeepgramASRProvider(env, deepgramKey, deepgramTimeoutMs);
+      this._routes.push({ provider, cooldown: new ASRCooldown(env.ASR_STATE, provider.name, 60) });
     }
   }
 
-  async _isCohereReady(file) {
-    if (!this._cohere || !this._cohere.supports(file)) {
+  async _isReady({ provider, cooldown }, file) {
+    if (!provider.supports(file)) {
+      console.info("[asr-route] unsupported_format", JSON.stringify({ provider: provider.name }));
       return false;
     }
 
     try {
-      return !(await this._cooldown.isActive());
+      if (await cooldown?.isActive()) {
+        console.info("[asr-route] cooldown_active", JSON.stringify({ provider: provider.name }));
+        return false;
+      }
+
+      return true;
     } catch (error) {
-      console.warn("[asr-route] cooldown_read_failed", JSON.stringify({ name: error.name }));
-      return false;
+      console.warn("[asr-route] cooldown_read_failed", JSON.stringify({ provider: provider.name, name: error.name }));
+      return provider instanceof GroqASRProvider;
     }
   }
 
@@ -1216,12 +1280,11 @@ class AutoTranscription {
     return status === 429 || status === 408 || status >= 500;
   }
 
-  async _pauseCohere(outcome) {
-    const seconds = outcome.status === 429 ? this._rateLimitCooldownSeconds : 60;
+  async _pause({ provider, cooldown }, outcome) {
     try {
-      await this._cooldown.pause(outcome.retryAfter, seconds);
+      await cooldown.pause(outcome);
     } catch (error) {
-      console.warn("[asr-route] cooldown_write_failed", JSON.stringify({ name: error.name }));
+      console.warn("[asr-route] cooldown_write_failed", JSON.stringify({ provider: provider.name, name: error.name }));
     }
   }
 
@@ -1242,19 +1305,35 @@ class AutoTranscription {
   }
 
   async transcribe(input, signal) {
-    let cooldownWrite;
-    if (await this._isCohereReady(input.file)) {
-      const primary = await this._cohere.transcribe(input, signal);
-      if (primary.result || !this._shouldFallback(primary.status)) {
-        return this._format(this._cohere, primary, input);
+    const writes = [];
+    let failure;
+
+    try {
+      for (const route of this._routes) {
+        if (!(await this._isReady(route, input.file))) {
+          continue;
+        }
+
+        const { provider, cooldown } = route;
+        const outcome = await provider.transcribe(input, signal);
+        if (outcome.result || !this._shouldFallback(outcome.status)) {
+          return this._format(provider, outcome, input);
+        }
+
+        failure = { provider, outcome };
+        if (cooldown) {
+          writes.push(this._pause(route, outcome));
+        }
       }
 
-      console.warn("[asr-route] cohere_fallback", JSON.stringify({ status: primary.status }));
-      cooldownWrite = this._pauseCohere(primary);
-    }
+      if (failure) {
+        return this._format(failure.provider, failure.outcome, input);
+      }
 
-    const [outcome] = await Promise.all([this._groq.transcribe(input, signal), cooldownWrite]);
-    return this._format(this._groq, outcome, input);
+      return apiError("ASR providers cooling down, retry later", 429, "rate_limit_error");
+    } finally {
+      await Promise.all(writes);
+    }
   }
 }
 
@@ -1389,7 +1468,7 @@ export default {
         service: "handy-openless-cloudflare-gateway",
         chat_model: settings.chatModel,
         transcription_model: settings.asrModel,
-        version: "3.3.0",
+        version: "3.4.0",
         hedge_enabled: settings.hedgeOnSlow,
         hedge_delay_ms: settings.hedgeDelayMs,
       });
