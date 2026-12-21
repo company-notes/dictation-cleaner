@@ -14,7 +14,7 @@ OpenWhispr / Handy / OpenLess
   ├─ Speech recognition: /v1/audio/transcriptions (auto-asr)
   │            │  Dedicated ASR_GATEWAY_KEY
   │            ▼
-  │       Your Cloudflare Worker → Cohere (optional) → Groq on fallback
+  │       Your Cloudflare Worker → Cohere (optional) → Groq → Deepgram (optional)
   │       Or configure Groq Whisper directly in the app
   └─ Text cleanup: OpenAI-compatible /v1/chat/completions
                │  Your Cloudflare Workers AI token
@@ -27,7 +27,7 @@ OpenWhispr / Handy / OpenLess
                   → Groq Qwen3.8-27B (requires GROQ_API_KEY)
 ```
 
-You can use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflare Whisper ASR adapter or select the private `auto-asr` model to route audio to Groq and optionally Cohere. With `auto-asr`, both ASR and LLM requests reach the same Worker as separate calls. The LLM cleanup pipeline and Cloudflare token authentication stay unchanged.
+You can use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflare Whisper ASR adapter or select the private `auto-asr` model to try Cohere (optional), Groq, then Deepgram (optional). With `auto-asr`, both ASR and LLM requests reach the same Worker as separate calls. The LLM cleanup pipeline and Cloudflare token authentication stay unchanged.
 
 ### Auto ASR gateway (OpenWhispr)
 
@@ -36,15 +36,18 @@ You can use the Worker's `/v1/audio/transcriptions` endpoint as a Cloudflare Whi
 3. Set the `GROQ_API_KEY` Worker secret if it is not already configured. Initially omit `COHERE_API_KEY` to test Groq-only routing and compare direct versus gateway latency.
 4. In OpenWhispr, open **AI Models → Speech to Text → Dictation → Cloud Provider → Custom**. Enter your Worker base URL ending in `/v1`, the value of `ASR_GATEWAY_KEY` as the API Key, and `auto-asr` as the model. If the application fetches the model list with this key, it will receive only `auto-asr`. Leave the language-model URL, Cloudflare API token, model, and prompts unchanged.
 5. To enable Cohere, create a dedicated Workers KV namespace and bind it as `ASR_STATE` under the Worker's bindings. Add the `COHERE_API_KEY` secret, then deploy. Use a trial key only under Cohere's evaluation terms; do not assume production usage is free.
+6. To add [Deepgram Nova-3](https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded), reuse the same `ASR_STATE` binding and add the Worker secret `DEEPGRAM_API_KEY`. Deploy the updated Worker. Keep the OpenWhispr settings unchanged. Remove the secret to disable Deepgram.
 
-The router tries Cohere Transcribe 2 first for its supported file extensions (WAV, FLAC, MP3, MPEG, MPGA, OGG). WebM and other extensions bypass Cohere and go to Groq without conversion. A 429, 408, timeout, invalid upstream response, or 5xx triggers at most one Groq fallback. Other 4xx failures (including incorrect provider credentials) are reported rather than hidden. No audio is sent to the LLM endpoint; audio is forwarded as multipart without base64 conversion or transcoding. Groq receives the Whisper vocabulary prompt; Cohere does not support that field. Both provider responses are normalized to the existing transcription response contract.
+The router tries Cohere for WAV, FLAC, MP3, MPEG, MPGA and OGG. Other extensions, including WebM, start at Groq. A 429, 408, timeout, invalid transcript or 5xx advances to the next available provider. Each provider receives at most one attempt per dictation. Other 4xx errors, including credential failures, stop the chain. Only Groq receives the vocabulary prompt. Cohere and Groq receive multipart forms. Deepgram receives the original binary audio with smart formatting enabled. For Deepgram, `zh` maps to `zh-TW`, empty or `auto` enables language detection, and other language codes pass through.
 
-Cohere's trial quota is currently 1,000 calls per month and 20 requests/minute. On a 429, the Worker persists a cooldown using the provider's Retry-After header when present, otherwise the configured cooldown (default one hour). Transient errors use a one-minute cooldown when no Retry-After is supplied. The next request after expiry probes Cohere again. The Worker does not guess a monthly reset date or claim an exact quota count; rate limits remain provider-authoritative. KV is eventually consistent, so other locations can briefly observe stale state. A KV read failure routes directly to Groq, and a write failure is logged but does not block the current Groq fallback. Use a separate KV namespace per gateway.
+Cohere keeps its existing KV cooldown. Enabling Deepgram adds independent Groq and Deepgram cooldowns. Each uses Retry-After when valid. Otherwise the delay is 60 seconds except for Cohere 429 responses, which default to one hour. Each eligible provider is tried again after expiry. If all eligible providers are cooling down, the gateway returns 429 without uploading audio. KV is eventually consistent. On KV read failure the gateway still attempts Groq and skips providers whose cooldown cannot be checked. Write failures are logged and do not prevent fallback.
 
 **Optional auto-ASR settings** (Text variables; defaults shown):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `DEEPGRAM_ASR_MODEL` | `nova-3` | Deepgram pre-recorded audio model |
+| `DEEPGRAM_ASR_TIMEOUT_MS` | `9000` | Maximum time for Deepgram |
 | `GROQ_ASR_MODEL` | `whisper-large-v3` | Groq audio model |
 | `COHERE_ASR_MODEL` | `cohere-transcribe-2.0` | Cohere audio model |
 | `GROQ_ASR_TIMEOUT_MS` | `12000` | Maximum time for a Groq ASR request |
@@ -53,7 +56,7 @@ Cohere's trial quota is currently 1,000 calls per month and 20 requests/minute. 
 
 The combined ASR timeouts must be no greater than 28,000 ms. The existing file size and language settings also apply. For automatic language detection, set `DEFAULT_ASR_LANGUAGE` to an empty value or send `language=auto` on the auto-ASR route. The default remains `zh` for Chinese dictation.
 
-To verify the route, check the response headers `x-asr-provider` and `x-asr-model`, and inspect Worker Observability logs for `[asr-route]`. The logs record provider, model, HTTP status, elapsed milliseconds and cooldown events, never speech, prompts or keys. Compare repeated requests with the same WAV file directly against Groq and through the Worker to measure real network overhead; the Worker adds a KV read only when Cohere is enabled and the file is supported. No latency guarantee is implied.
+To verify the route, check the response headers `x-asr-provider` and `x-asr-model`, and inspect Worker Observability logs for `[asr-route]`. The logs record provider, model, HTTP status, elapsed milliseconds and cooldown events, never speech, prompts or keys. Compare repeated requests with the same WAV file directly against Groq and through the Worker to measure real network overhead; each provider with a cooldown incurs one KV read when reached for a supported file. No latency guarantee is implied.
 
 See [Cohere transcription](https://docs.cohere.com/docs/audio-transcription-quickstart), [Cohere rate limits](https://docs.cohere.com/docs/rate-limits), [Groq speech to text](https://console.groq.com/docs/speech-to-text), and [Workers KV consistency](https://developers.cloudflare.com/kv/concepts/how-kv-works/).
 
@@ -77,6 +80,7 @@ See [Cohere transcription](https://docs.cohere.com/docs/audio-transcription-quic
 | --- | --- | --- |
 | `GROQ_API_KEY` | Secret | Your Groq API key, used for text-cleanup fallback and auto-ASR |
 | `ASR_GATEWAY_KEY` | Secret | Private client token for auto-asr; required only for auto-ASR |
+| `DEEPGRAM_API_KEY` | Secret | Optional final ASR fallback, requires `ASR_STATE` |
 | `COHERE_API_KEY` | Secret | Optional Cohere API key; enables Cohere when `ASR_STATE` KV is bound |
 
 **Where to put the Cloudflare API token:** Enter it in your dictation application's **language-model API Key** field (or the ASR API Key field only when using the Cloudflare Whisper adapter). Use the separate ASR gateway key for `auto-asr`. The Worker forwards `Authorization: Bearer <your Cloudflare Workers AI token>` to Cloudflare. There is no server-side Cloudflare token binding to configure. Never put a real token in `worker.js`, GitHub, a README, or screenshots.
@@ -187,7 +191,7 @@ Cloudflare and Groq offer different models and have separate quotas, pricing and
 
 ## Privacy and security
 
-- This is **not** a fully local speech recognition pipeline. Audio passes through the Worker when using `auto-asr`, and goes to Cohere or Groq (both may receive audio on a fallback). Cloudflare Workers AI receives transcribed text for cleanup.
+- This is **not** a fully local speech recognition pipeline. Audio passes through the Worker when using `auto-asr`, and may reach all three configured providers during fallback. Cloudflare Workers AI receives transcribed text for cleanup.
 - A request with a Cloudflare API token is sent over HTTPS to your Worker. The Worker forwards the same token to Cloudflare, which validates it. Anyone with a valid token for your configured account could consume that account's inference quota; do not share tokens publicly.
 - The optional Groq fallback and delayed hedge use `GROQ_API_KEY` stored as a Worker **Secret**. Keep it out of source control.
 - The Worker logs model routing (`[llm-route] selected_model`) and limited response-status/shape metadata (`[cf-chat]` records both `requested_model` and `upstream_model` when Cloudflare provides it); it does **not** log transcript text, request headers, API tokens or full model outputs. Cloudflare's platform logs may still contain network metadata.
@@ -203,7 +207,7 @@ node --test tests/ASRFlowTest.mjs
 node --test test.mjs tests/ASRFlowTest.mjs
 ```
 
-The live speech test is opt-in. Set `DICTATION_CLEANER_TEST_AUDIO` to a local WAV file containing spoken audio and set `DICTATION_CLEANER_TEST_GROQ_API_KEY` to exercise Groq with a test account. Additionally set `DICTATION_CLEANER_TEST_COHERE_API_KEY` to exercise Cohere with Groq as fallback. These variables must be provided via the environment; never commit credentials. Without the required credentials and fixture, the corresponding live tests are reported as skipped. GitHub Actions runs the syntax check and both scenario suites.
+The live speech test is opt-in. Set `DICTATION_CLEANER_TEST_AUDIO` to a local WAV file containing spoken audio and set `DICTATION_CLEANER_TEST_GROQ_API_KEY` to exercise Groq with a test account. Additionally set `DICTATION_CLEANER_TEST_COHERE_API_KEY` to exercise Cohere with Groq as fallback. To test Deepgram separately, set the WAV path and `DICTATION_CLEANER_TEST_DEEPGRAM_API_KEY`. The fixture puts Groq in cooldown without sending it audio. These variables must be provided via the environment; never commit credentials. Without the required credentials and fixture, the corresponding live tests are reported as skipped. GitHub Actions runs the syntax check and both scenario suites.
 
 ## References
 
