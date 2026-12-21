@@ -990,12 +990,149 @@ class TranscriptionResponse {
   }
 }
 
+class ASRCredentials {
+  static _cursors = new Map();
+
+  static from(env, provider) {
+    const prefix = provider.toUpperCase();
+    const setting = prefix + "_ASR_KEYS";
+    if (env[setting] === undefined) {
+      const single = optionalText(env, prefix + "_API_KEY", "").trim();
+      return single ? new this(provider, [single]) : null;
+    }
+
+    let keys;
+    try {
+      keys = JSON.parse(env[setting]);
+    } catch {
+      throw new Error(setting + " must be a JSON array");
+    }
+
+    if (!Array.isArray(keys) || !keys.length || keys.some(key => typeof key !== "string" || !/^[!-~]+$/.test(key))
+        || new Set(keys).size !== keys.length) {
+      throw new Error(setting + " requires distinct nonempty API keys");
+    }
+
+    return new this(provider, keys);
+  }
+
+  constructor(provider, keys) {
+    this._provider = provider;
+    this._keys = keys;
+  }
+
+  next() {
+    if (this._keys.length === 1) {
+      return this._keys[0];
+    }
+
+    // Only the slot index survives across requests on this isolate.
+    const cursors = this.constructor._cursors;
+    const index = (cursors.get(this._provider) ?? 0) % this._keys.length;
+    cursors.set(this._provider, (index + 1) % this._keys.length);
+    return this._keys[index];
+  }
+}
+
+class ASRUsage {
+  static _schema = `CREATE TABLE IF NOT EXISTS asr_daily (
+    day TEXT NOT NULL, provider TEXT NOT NULL,
+    attempts INTEGER NOT NULL, successes INTEGER NOT NULL, rateLimited INTEGER NOT NULL,
+    successMs INTEGER NOT NULL, totalMs INTEGER NOT NULL,
+    audioSeconds REAL NOT NULL, timedClips INTEGER NOT NULL,
+    PRIMARY KEY (day, provider)
+  )`;
+
+  static _increment = `INSERT INTO asr_daily
+    (day, provider, attempts, successes, rateLimited, successMs, totalMs, audioSeconds, timedClips)
+    VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(day, provider) DO UPDATE SET
+      attempts = attempts + 1,
+      successes = successes + excluded.successes,
+      rateLimited = rateLimited + excluded.rateLimited,
+      successMs = successMs + excluded.successMs,
+      totalMs = totalMs + excluded.totalMs,
+      audioSeconds = audioSeconds + excluded.audioSeconds,
+      timedClips = timedClips + excluded.timedClips`;
+
+  static _summary = `SELECT provider, SUM(attempts) AS attempts,
+    SUM(successes) AS successes, SUM(rateLimited) AS rateLimited,
+    ROUND(100.0 * SUM(successes) / SUM(attempts), 2) AS successPercent,
+    ROUND(1.0 * SUM(successMs) / NULLIF(SUM(successes), 0), 1) AS avgSuccessMs,
+    ROUND(1.0 * SUM(totalMs) / SUM(attempts), 1) AS avgAttemptMs,
+    ROUND(SUM(audioSeconds), 3) AS audioSeconds, SUM(timedClips) AS timedClips
+    FROM asr_daily WHERE day BETWEEN ? AND ? GROUP BY provider ORDER BY provider`;
+
+  static _day(timestamp) {
+    return new Date(timestamp + 8 * 3600000).toISOString().slice(0, 10);
+  }
+
+  static async report(request, env) {
+    if (!AutoTranscription.isAuthorized(bearerFrom(request), env)) {
+      return apiError("Invalid ASR gateway key", 401, "authentication_error");
+    }
+    if (!env.ASR_STATS) {
+      return apiError("Bind ASR_STATS to a D1 database", 503, "configuration_error");
+    }
+
+    const date = new URL(request.url).searchParams.get("date") || this._day(Date.now());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date))
+        || new Date(date).toISOString().slice(0, 10) !== date) {
+      return apiError("Expected a valid YYYY-MM-DD date", 400);
+    }
+
+    const month = date.slice(0, 7);
+    const db = env.ASR_STATS;
+    try {
+      const [, daily, monthly] = await db.batch([
+        db.prepare(this._schema),
+        db.prepare(this._summary).bind(date, date),
+        db.prepare(this._summary).bind(month + "-01", month + "-31"),
+      ]);
+      return responseJson({ timeZone: "Asia/Taipei", date, month, daily: daily.results, monthly: monthly.results });
+    } catch (error) {
+      console.warn("[asr-stats] read_failed", error.name);
+      return apiError("ASR statistics unavailable", 503, "server_error");
+    }
+  }
+
+  constructor(db) {
+    this._db = db;
+    this._attempts = [];
+  }
+
+  record(provider, startedAt, outcome) {
+    const elapsed = Date.now() - startedAt;
+    const success = Boolean(outcome.result);
+    const duration = outcome.result?.duration;
+    const timed = Number.isFinite(duration) && duration >= 0;
+
+    this._attempts.push([
+      this.constructor._day(startedAt), provider, Number(success), Number(outcome.status === 429),
+      success ? elapsed : 0, elapsed, timed ? duration : 0, Number(timed),
+    ]);
+  }
+
+  async save() {
+    if (!this._attempts.length) {
+      return;
+    }
+
+    try {
+      const statements = this._attempts.map(values => this._db.prepare(this.constructor._increment).bind(...values));
+      await this._db.batch([this._db.prepare(this.constructor._schema), ...statements]);
+    } catch (error) {
+      console.warn("[asr-stats] write_failed", error.name);
+    }
+  }
+}
+
 class ASRProvider {
   constructor({ name, url, model, key, timeoutMs }) {
     this.name = name;
     this.url = url;
     this.model = model;
-    this._key = key;
+    this._credentials = key;
     this._timeoutMs = timeoutMs;
   }
 
@@ -1062,23 +1199,24 @@ class MultipartASRProvider extends ASRProvider {
     }
 
     form.set("file", input.file, input.file.name);
-    return { url: this.url, headers: { authorization: "Bearer " + this._key }, body: form };
+    return { url: this.url, headers: { authorization: "Bearer " + this._credentials.next() }, body: form };
   }
 }
 
 class GroqASRProvider extends MultipartASRProvider {
-  constructor(env, timeoutMs) {
+  constructor(env, key, timeoutMs) {
     super({
       name: "groq",
       url: "https://api.groq.com/openai/v1/audio/transcriptions",
       model: nonEmptyText(env, "GROQ_ASR_MODEL", "whisper-large-v3"),
-      key: nonEmptyText(env, "GROQ_API_KEY", ""),
+      key,
       timeoutMs,
     });
+    this._responseFormat = env.ASR_STATS ? "verbose_json" : "json";
   }
 
   _getParameters(input) {
-    const parameters = { response_format: "json" };
+    const parameters = { response_format: this._responseFormat };
     if (input.language && input.language !== "auto") {
       parameters.language = input.language;
     }
@@ -1120,9 +1258,19 @@ class DeepgramASRProvider extends ASRProvider {
       key,
       timeoutMs,
     });
+
+    this._language = optionalText(env, "DEEPGRAM_ASR_LANGUAGE", "").trim();
+
+    const terms = optionalText(env, "DEEPGRAM_ASR_KEYTERMS", "").split(",").map(term => term.trim());
+    this._terms = [...new Set(terms.filter(Boolean))];
+    if (this._terms.some(term => /[:;\r\n]/.test(term)) || new TextEncoder().encode(this._terms.join(" ")).length > 500) {
+      throw new Error("DEEPGRAM_ASR_KEYTERMS requires comma-separated terms without weights, up to 500 UTF-8 bytes");
+    }
   }
 
   _request({ file, language }) {
+    language = this._language || language;
+
     const url = new URL(this.url);
     url.searchParams.set("model", this.model);
     url.searchParams.set("smart_format", "true");
@@ -1133,8 +1281,17 @@ class DeepgramASRProvider extends ASRProvider {
       url.searchParams.set("language", language === "zh" ? "zh-TW" : language);
     }
 
+    if (language === "multi") {
+      url.searchParams.append("language_hint", "zh");
+      url.searchParams.append("language_hint", "en");
+    }
+
+    for (const term of this._terms) {
+      url.searchParams.append("keyterm", term);
+    }
+
     const headers = {
-      authorization: "Token " + this._key,
+      authorization: "Token " + this._credentials.next(),
       "content-type": file.type.startsWith("audio/") ? file.type : "application/octet-stream",
     };
     return { url: url.href, headers, body: file };
@@ -1142,7 +1299,11 @@ class DeepgramASRProvider extends ASRProvider {
 
   _normalize(payload) {
     const channel = payload?.results?.channels?.[0];
-    return { text: channel?.alternatives?.[0]?.transcript, language: channel?.detected_language };
+    return {
+      text: channel?.alternatives?.[0]?.transcript,
+      duration: payload?.metadata?.duration,
+      language: channel?.detected_language,
+    };
   }
 }
 
@@ -1197,6 +1358,79 @@ class ASRCooldown {
   }
 }
 
+class ASRRoutes {
+  static _providers = new Map([
+    ["cohere", { type: CohereASRProvider, timeout: 5000 }],
+    ["groq", { type: GroqASRProvider, timeout: 12000 }],
+    ["deepgram", { type: DeepgramASRProvider, timeout: 9000 }],
+  ]);
+
+  static _order(env) {
+    const order = nonEmptyText(env, "ASR_PROVIDER_ORDER", [...this._providers.keys()].join(","))
+      .split(",").map(name => name.trim().toLowerCase());
+    if (new Set(order).size !== order.length || order.some(name => !this._providers.has(name))) {
+      throw new Error("ASR_PROVIDER_ORDER requires unique names from cohere, groq, deepgram");
+    }
+
+    return order;
+  }
+
+  static build(env) {
+    const order = this._order(env);
+    const routes = [];
+    let budget = 0;
+
+    for (const name of order) {
+      const keys = ASRCredentials.from(env, name);
+      if (!keys && env.ASR_PROVIDER_ORDER === undefined && name !== "groq") {
+        continue;
+      }
+      if (!keys) {
+        throw new Error("Missing ASR credentials for " + name);
+      }
+
+      const { type, timeout } = this._providers.get(name);
+      const timeoutMs = positiveInteger(env, name.toUpperCase() + "_ASR_TIMEOUT_MS", timeout);
+      budget += timeoutMs;
+
+      const provider = new type(env, keys, timeoutMs);
+      routes.push({ provider });
+    }
+
+    if (budget > 28000) {
+      throw new Error("Combined ASR timeouts must not exceed 28000ms");
+    }
+
+    const hasDeepgram = routes.some(route => route.provider instanceof DeepgramASRProvider);
+    for (const route of routes) {
+      const { provider } = route;
+      if (provider instanceof GroqASRProvider && !hasDeepgram && route === routes.at(-1)) {
+        continue;
+      }
+      if (!env.ASR_STATE) {
+        throw new Error("Bind ASR_STATE KV to enable Cohere or Deepgram");
+      }
+
+      const seconds = provider instanceof CohereASRProvider
+        ? positiveInteger(env, "COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS", 3600) : 60;
+      route.cooldown = new ASRCooldown(env.ASR_STATE, provider.name, seconds);
+    }
+
+    return routes;
+  }
+
+  static forFile(routes, file) {
+    return routes.filter(({ provider }) => {
+      if (provider.supports(file)) {
+        return true;
+      }
+
+      console.info("[asr-route] unsupported_format", JSON.stringify({ provider: provider.name }));
+      return false;
+    });
+  }
+}
+
 class AutoTranscription {
   static MODEL = "auto-asr";
 
@@ -1205,7 +1439,7 @@ class AutoTranscription {
     return typeof key === "string" && key.length > 0 && authorization?.split(/\s+/)[1] === key;
   }
 
-  static async handle(input, authorization, env, signal) {
+  static async handle(input, authorization, env, signal, ctx) {
     if (!env.ASR_GATEWAY_KEY) {
       return apiError("Set ASR_GATEWAY_KEY Worker secret to enable auto-asr", 503, "configuration_error");
     }
@@ -1220,49 +1454,15 @@ class AutoTranscription {
       return apiError(error.message, 503, "configuration_error");
     }
 
-    return router.transcribe(input, signal);
+    return router.transcribe(input, signal, ctx);
   }
 
   constructor(env) {
-    const groqTimeoutMs = positiveInteger(env, "GROQ_ASR_TIMEOUT_MS", 12000);
-    const cohereKey = optionalText(env, "COHERE_API_KEY", "").trim();
-    const cohereTimeoutMs = cohereKey ? positiveInteger(env, "COHERE_ASR_TIMEOUT_MS", 5000) : 0;
-    const deepgramKey = optionalText(env, "DEEPGRAM_API_KEY", "").trim();
-    const deepgramTimeoutMs = deepgramKey ? positiveInteger(env, "DEEPGRAM_ASR_TIMEOUT_MS", 9000) : 0;
-
-    if (groqTimeoutMs + cohereTimeoutMs + deepgramTimeoutMs > 28000) {
-      throw new Error("Combined ASR timeouts must not exceed 28000ms");
-    }
-
-    if ((cohereKey || deepgramKey) && !env.ASR_STATE) {
-      throw new Error("Bind ASR_STATE KV to enable Cohere or Deepgram");
-    }
-
-    this._routes = [];
-    if (cohereKey) {
-      const provider = new CohereASRProvider(env, cohereKey, cohereTimeoutMs);
-      const seconds = positiveInteger(env, "COHERE_ASR_RATE_LIMIT_COOLDOWN_SECONDS", 3600);
-      this._routes.push({ provider, cooldown: new ASRCooldown(env.ASR_STATE, provider.name, seconds) });
-    }
-
-    const groq = new GroqASRProvider(env, groqTimeoutMs);
-    this._routes.push({
-      provider: groq,
-      cooldown: deepgramKey ? new ASRCooldown(env.ASR_STATE, groq.name, 60) : null,
-    });
-
-    if (deepgramKey) {
-      const provider = new DeepgramASRProvider(env, deepgramKey, deepgramTimeoutMs);
-      this._routes.push({ provider, cooldown: new ASRCooldown(env.ASR_STATE, provider.name, 60) });
-    }
+    this._routes = ASRRoutes.build(env);
+    this._usage = env.ASR_STATS ? new ASRUsage(env.ASR_STATS) : null;
   }
 
-  async _isReady({ provider, cooldown }, file) {
-    if (!provider.supports(file)) {
-      console.info("[asr-route] unsupported_format", JSON.stringify({ provider: provider.name }));
-      return false;
-    }
-
+  async _isReady({ provider, cooldown }) {
     try {
       if (await cooldown?.isActive()) {
         console.info("[asr-route] cooldown_active", JSON.stringify({ provider: provider.name }));
@@ -1304,18 +1504,26 @@ class AutoTranscription {
     return apiError(message, clientStatus, "upstream_error");
   }
 
-  async transcribe(input, signal) {
+  async transcribe(input, signal, ctx) {
+    const eligible = ASRRoutes.forFile(this._routes, input.file);
+    if (!eligible.length) {
+      return apiError("No configured ASR provider supports this file format", 415);
+    }
+
     const writes = [];
     let failure;
 
     try {
-      for (const route of this._routes) {
-        if (!(await this._isReady(route, input.file))) {
+      for (const route of eligible) {
+        if (!(await this._isReady(route))) {
           continue;
         }
 
         const { provider, cooldown } = route;
+        const startedAt = Date.now();
         const outcome = await provider.transcribe(input, signal);
+        this._usage?.record(provider.name, startedAt, outcome);
+
         if (outcome.result || !this._shouldFallback(outcome.status)) {
           return this._format(provider, outcome, input);
         }
@@ -1332,12 +1540,21 @@ class AutoTranscription {
 
       return apiError("ASR providers cooling down, retry later", 429, "rate_limit_error");
     } finally {
+      if (this._usage) {
+        const save = this._usage.save();
+        if (ctx) {
+          ctx.waitUntil(save);
+        } else {
+          writes.push(save);
+        }
+      }
+
       await Promise.all(writes);
     }
   }
 }
 
-async function handleTranscription(request, cloudflareToken, env, cloudflareAIRoot, settings) {
+async function handleTranscription(request, cloudflareToken, env, cloudflareAIRoot, settings, ctx) {
   if (limitByHeader(request, settings.maxMultipartBytes)) {
     return apiError(`Audio upload too large (max ${settings.maxAudioBytes} bytes of audio)`, 413);
   }
@@ -1393,7 +1610,7 @@ async function handleTranscription(request, cloudflareToken, env, cloudflareAIRo
   if (isAuto) {
     return AutoTranscription.handle({
       file, language, prompt: initialPrompt, responseFormat,
-    }, cloudflareToken, env, request.signal);
+    }, cloudflareToken, env, request.signal, ctx);
   }
 
   // Audio encoding is passed to Cloudflare Whisper, which validates the format.
@@ -1447,7 +1664,7 @@ async function handleTranscription(request, cloudflareToken, env, cloudflareAIRo
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
 
     const configurationError = validateConfiguration(env);
@@ -1468,10 +1685,14 @@ export default {
         service: "handy-openless-cloudflare-gateway",
         chat_model: settings.chatModel,
         transcription_model: settings.asrModel,
-        version: "3.4.0",
+        version: "3.5.0",
         hedge_enabled: settings.hedgeOnSlow,
         hedge_delay_ms: settings.hedgeDelayMs,
       });
+    }
+
+    if (request.method === "GET" && path === "/v1/asr/stats") {
+      return ASRUsage.report(request, env);
     }
 
     // Authenticated clients see Cloudflare's live text-generation catalog.
@@ -1517,6 +1738,6 @@ export default {
     const cloudflareAIRoot = getCloudflareAIRoot(env.CF_ACCOUNT_ID);
     return chat
       ? handleChat(request, cloudflareToken, env, cloudflareAIRoot, settings)
-      : handleTranscription(request, cloudflareToken, env, cloudflareAIRoot, settings);
+      : handleTranscription(request, cloudflareToken, env, cloudflareAIRoot, settings, ctx);
   },
 };
